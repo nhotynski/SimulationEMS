@@ -412,7 +412,7 @@ namespace IndustrialConveyor.Simulation.Movement
                 Initialize();
             foreach (var node in network.Nodes)
             {
-                if (node.Kind == TrackNodeKind.Split)
+                if (node.Kind != TrackNodeKind.Merge)
                     yield return node;
             }
         }
@@ -428,10 +428,10 @@ namespace IndustrialConveyor.Simulation.Movement
             var node = network.FindNode(switchName);
             if (node == null)
                 throw new ArgumentException($"Switch '{switchName}' was not found.", nameof(switchName));
-            if (node.Kind == TrackNodeKind.Split)
-                node.RequestOutIndex(state);
-            else
+            if (node.Kind == TrackNodeKind.Merge)
                 node.RequestInIndex(state);
+            else
+                node.RequestOutIndex(state);
         }
 
         /// <summary>Advances every drive exactly one supplied deterministic simulation step.</summary>

@@ -79,7 +79,9 @@ namespace IndustrialConveyor.Simulation.CameraControl
         private void UpdateLook()
         {
             var mouse = Mouse.current;
-            if (mouse == null || !mouse.rightButton.isPressed)
+            var keyboard = Keyboard.current;
+            // Right Alt + mouse buttons pick points and elements of the rail, so they must not rotate the camera.
+            if (mouse == null || !mouse.rightButton.isPressed || (keyboard != null && keyboard.rightAltKey.isPressed))
             {
                 EndLook();
                 return;

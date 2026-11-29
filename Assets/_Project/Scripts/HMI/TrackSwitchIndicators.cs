@@ -50,7 +50,7 @@ namespace IndustrialConveyor.Simulation.HMI
 
                 string text;
                 Color color;
-                if (node.Kind == TrackNodeKind.Split)
+                if (node.Kind != TrackNodeKind.Merge)
                 {
                     var label = node.SelectedOutIndex < node.OutLabels.Count ? node.OutLabels[node.SelectedOutIndex] : "Q" + node.SelectedOutIndex;
                     text = $"{node.Name}  {label}{(node.IsLocked ? "  LOCK" : string.Empty)}";

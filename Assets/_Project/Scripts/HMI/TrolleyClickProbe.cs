@@ -15,6 +15,17 @@ namespace IndustrialConveyor.Simulation.HMI
         private const int WindowId = 638214;
         private const int UdpWindowId = 638215;
         private const int TrackWindowId = 638216;
+        private const string RowFieldControlName = "TrolleyRowField";
+
+        private enum TrolleySortMode
+        {
+            None,
+            Id,
+            Position
+        }
+
+        private readonly List<TrolleyData> displayOrder = new List<TrolleyData>();
+        private TrolleySortMode sortMode;
         private readonly Dictionary<string, string> targetInputs = new Dictionary<string, string>();
         private readonly Dictionary<string, string> positionInputs = new Dictionary<string, string>();
 
@@ -23,9 +34,11 @@ namespace IndustrialConveyor.Simulation.HMI
         private bool expanded;
         private int selectedTypeIndex;
         private string addPositionInput;
+        private bool addPositionInitialized;
         private string panelError;
         private string panelMessage;
         private Vector2 scrollPosition;
+        private readonly Dictionary<int, Vector2> windowScroll = new Dictionary<int, Vector2>();
         private Rect windowRect;
         private UdpPositionSender udpSender;
         private UdpSettings udpSettings;
@@ -46,6 +59,8 @@ namespace IndustrialConveyor.Simulation.HMI
         private GUIStyle windowStyle;
         private GUIStyle rowStyle;
         private GUIStyle headingStyle;
+        private GUIStyle headerButtonStyle;
+        private GUIStyle headerActiveStyle;
         private GUIStyle labelStyle;
         private GUIStyle statusStyle;
         private GUIStyle errorStyle;
@@ -70,6 +85,8 @@ namespace IndustrialConveyor.Simulation.HMI
             udpSender = GetComponent<UdpPositionSender>();
             if (GetComponent<TrackSwitchIndicators>() == null)
                 gameObject.AddComponent<TrackSwitchIndicators>();
+            if (GetComponent<TrackPicker>() == null)
+                gameObject.AddComponent<TrackPicker>();
             if (udpSender == null)
                 udpSender = gameObject.AddComponent<UdpPositionSender>();
             udpSettings = UdpSettings.Load();
@@ -171,9 +188,9 @@ namespace IndustrialConveyor.Simulation.HMI
             GUILayout.Space(6f);
 
             GUILayout.BeginHorizontal();
-            Header("ID", 50f);
+            SortHeader("ID", 50f, TrolleySortMode.Id);
             Header("TYPE", 90f);
-            Header("POSITION (barcode)", 130f);
+            SortHeader("POSITION (barcode)", 130f, TrolleySortMode.Position);
             Header("MOVE TO (barcode)", 130f);
             Header("", 56f);
             Header("ACTUAL mm/s", 82f);
@@ -182,16 +199,24 @@ namespace IndustrialConveyor.Simulation.HMI
             Header("", 46f);
             GUILayout.EndHorizontal();
 
-            var scrollHeight = Mathf.Max(60f, windowRect.height - 176f);
-            scrollPosition = GUILayout.BeginScrollView(scrollPosition, GUILayout.Height(scrollHeight));
-            for (var index = 0; index < simulationManager.Trolleys.Count; index++)
+            UpdateDisplayOrder();
+            scrollPosition = GUILayout.BeginScrollView(scrollPosition, GUILayout.ExpandHeight(true));
+            for (var index = 0; index < displayOrder.Count; index++)
             {
-                if (DrawTrolleyRow(simulationManager.Trolleys[index]))
+                var trolley = displayOrder[index];
+                if (!IsActive(trolley))
+                    continue;
+                if (DrawTrolleyRow(trolley) && IsActive(trolley))
                     index--;
             }
             GUILayout.EndScrollView();
 
             GUI.DragWindow(new Rect(0f, 0f, windowRect.width - 100f, 24f));
+        }
+
+        private Vector2 GetWindowScroll(int id)
+        {
+            return windowScroll.TryGetValue(id, out var value) ? value : Vector2.zero;
         }
 
         private void DrawUdpWindow(int id)
@@ -203,6 +228,7 @@ namespace IndustrialConveyor.Simulation.HMI
                 udpExpanded = false;
             GUILayout.EndHorizontal();
 
+            windowScroll[UdpWindowId] = GUILayout.BeginScrollView(GetWindowScroll(UdpWindowId), GUILayout.ExpandHeight(true));
             GUILayout.Label(udpSender.IsRunning
                 ? $"RUNNING  |  {udpSender.PacketsSent} packets sent"
                 : "STOPPED", statusStyle);
@@ -248,6 +274,7 @@ namespace IndustrialConveyor.Simulation.HMI
             GUILayout.Label($"Telegram: {PositionTelegram.TotalSize} B = {PositionTelegram.HeaderSize} B header + " +
                             $"{PositionTelegram.MaximumRecords} x {PositionTelegram.RecordSize} B records (little-endian).", statusStyle);
             GUILayout.Label("Record: id u16, type u8, drive u8, position mm u32, speed mm/s i32.", statusStyle);
+            GUILayout.EndScrollView();
 
             GUI.DragWindow(new Rect(0f, 0f, udpWindowRect.width - 100f, 24f));
         }
@@ -261,6 +288,7 @@ namespace IndustrialConveyor.Simulation.HMI
                 trackExpanded = false;
             GUILayout.EndHorizontal();
 
+            windowScroll[TrackWindowId] = GUILayout.BeginScrollView(GetWindowScroll(TrackWindowId), GUILayout.ExpandHeight(true));
             var length = simulationManager.Network != null ? simulationManager.Network.TotalLengthMeters : 0f;
             GUILayout.Label(string.IsNullOrEmpty(TrackSource.LoadedFilePath)
                 ? $"ACTIVE TRACK: scene asset  |  {length:F1} m"
@@ -296,7 +324,7 @@ namespace IndustrialConveyor.Simulation.HMI
                             "restart UDP afterwards). The file is remembered for the next start.", statusStyle);
 
             DrawSwitchControls();
-
+            GUILayout.EndScrollView();
             GUI.DragWindow(new Rect(0f, 0f, trackWindowRect.width - 100f, 24f));
         }
 
@@ -309,15 +337,28 @@ namespace IndustrialConveyor.Simulation.HMI
 
             GUILayout.Space(8f);
             GUILayout.Label("SWITCHES", headingStyle);
-            GUILayout.Label("Split: choose the exit. Merge: AUTO, or hold one input open (the other waits). A change waits until the switch is free.",
+            GUILayout.Label("Choose a switch exit or transfer position. Lift UP/DOWN moves one level; changes wait until the track is free.",
                 statusStyle);
             var previousColor = GUI.color;
             foreach (var node in switchNodes)
             {
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(node.Name, labelStyle, GUILayout.Width(56f));
-                if (node.Kind == TrackNodeKind.Split)
+                if (node.Kind != TrackNodeKind.Merge)
                 {
+                    if (node.HasVerticalMovement)
+                    {
+                        var canMoveDown = node.TryGetAdjacentVerticalPosition(-1, out var downIndex);
+                        var canMoveUp = node.TryGetAdjacentVerticalPosition(1, out var upIndex);
+                        var previousEnabled = GUI.enabled;
+                        GUI.enabled = previousEnabled && canMoveDown;
+                        if (GUILayout.Button("DOWN", buttonStyle, GUILayout.Width(68f), GUILayout.Height(26f)))
+                            ApplySwitch(node, downIndex);
+                        GUI.enabled = previousEnabled && canMoveUp;
+                        if (GUILayout.Button("UP", buttonStyle, GUILayout.Width(68f), GUILayout.Height(26f)))
+                            ApplySwitch(node, upIndex);
+                        GUI.enabled = previousEnabled;
+                    }
                     for (var index = 0; index < node.OutEdges.Count; index++)
                     {
                         var selected = node.SelectedOutIndex == index;
@@ -446,7 +487,6 @@ namespace IndustrialConveyor.Simulation.HMI
             }
 
             selectedTypeIndex = Mathf.Clamp(selectedTypeIndex, 0, availableTypes.Count - 1);
-            var previousTypeIndex = selectedTypeIndex;
             var typeNames = new string[availableTypes.Count];
             for (var index = 0; index < availableTypes.Count; index++)
                 typeNames[index] = availableTypes[index] != null ? availableTypes[index].DisplayName : "Missing type";
@@ -456,9 +496,11 @@ namespace IndustrialConveyor.Simulation.HMI
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("POSITION (barcode)", statusStyle, GUILayout.Width(112f));
-            if ((string.IsNullOrEmpty(addPositionInput) || selectedTypeIndex != previousTypeIndex) &&
-                availableTypes[selectedTypeIndex] != null)
+            if (!addPositionInitialized && availableTypes[selectedTypeIndex] != null)
+            {
                 RefreshSuggestedPosition(availableTypes[selectedTypeIndex]);
+                addPositionInitialized = true;
+            }
             addPositionInput = GUILayout.TextField(addPositionInput ?? "0", fieldStyle, GUILayout.Width(112f));
             if (GUILayout.Button("ADD", buttonStyle, GUILayout.Width(70f), GUILayout.Height(28f)))
                 AddSelectedTrolley(availableTypes[selectedTypeIndex]);
@@ -495,6 +537,7 @@ namespace IndustrialConveyor.Simulation.HMI
                 var current = simulationManager.GetBarcode(trolley);
                 positionInput = current >= 0 ? current.ToString(CultureInfo.InvariantCulture) : string.Empty;
             }
+            GUI.SetNextControlName(RowFieldControlName);
             positionInputs[trolley.TrolleyId] = GUILayout.TextField(positionInput, fieldStyle, GUILayout.Width(130f));
             if (GUILayout.Button("MOVE", buttonStyle, GUILayout.Width(56f)))
             {
@@ -523,6 +566,7 @@ namespace IndustrialConveyor.Simulation.HMI
 
             if (!targetInputs.TryGetValue(trolley.TrolleyId, out var input))
                 input = (trolley.TargetSpeedMetersPerSecond * 1000f).ToString("F0", CultureInfo.InvariantCulture);
+            GUI.SetNextControlName(RowFieldControlName);
             targetInputs[trolley.TrolleyId] = GUILayout.TextField(input, fieldStyle, GUILayout.Width(90f));
 
             if (GUILayout.Button("SET", buttonStyle, GUILayout.Width(44f)))
@@ -591,7 +635,6 @@ namespace IndustrialConveyor.Simulation.HMI
                 positionInputs[trolley.TrolleyId] = where;
                 targetInputs[trolley.TrolleyId] = (trolley.TargetSpeedMetersPerSecond * 1000f)
                     .ToString("F0", CultureInfo.InvariantCulture);
-                RefreshSuggestedPosition(trolleyType);
                 scrollPosition.y = float.MaxValue;
                 panelMessage = $"Added {trolley.TrolleyId} ({trolley.TrolleyType.DisplayName}) at barcode {where}.";
                 panelError = null;
@@ -620,7 +663,8 @@ namespace IndustrialConveyor.Simulation.HMI
 
         private void EnsureStyles()
         {
-            if (windowStyle != null)
+            // After a script reload in Play Mode older styles can survive while newly added ones are null.
+            if (windowStyle != null && headerButtonStyle != null && headerActiveStyle != null)
                 return;
 
             windowStyle = new GUIStyle(GUI.skin.window)
@@ -641,6 +685,11 @@ namespace IndustrialConveyor.Simulation.HMI
                 alignment = TextAnchor.MiddleLeft
             };
             headingStyle.normal.textColor = new Color(0.36f, 0.9f, 0.9f);
+            headerButtonStyle = new GUIStyle(headingStyle);
+            headerButtonStyle.hover.textColor = Color.white;
+            headerButtonStyle.active.textColor = Color.white;
+            headerActiveStyle = new GUIStyle(headerButtonStyle);
+            headerActiveStyle.normal.textColor = new Color(0.55f, 1f, 0.6f);
             labelStyle = new GUIStyle(GUI.skin.label)
             {
                 fontSize = 12,
@@ -687,6 +736,90 @@ namespace IndustrialConveyor.Simulation.HMI
         private void Header(string title, float width)
         {
             GUILayout.Label(title, headingStyle, GUILayout.Width(width));
+        }
+
+        // Clicking the active column again returns to the simulation's own order.
+        private void SortHeader(string title, float width, TrolleySortMode mode)
+        {
+            var active = sortMode == mode;
+            if (GUILayout.Button(active ? title + "  ^" : title, active ? headerActiveStyle : headerButtonStyle,
+                    GUILayout.Width(width)))
+            {
+                sortMode = active ? TrolleySortMode.None : mode;
+                displayOrder.Clear();
+            }
+        }
+
+        private bool IsActive(TrolleyData trolley)
+        {
+            var trolleys = simulationManager.Trolleys;
+            for (var index = 0; index < trolleys.Count; index++)
+            {
+                if (ReferenceEquals(trolleys[index], trolley))
+                    return true;
+            }
+            return false;
+        }
+
+        // The order is recomputed on the Layout event only, so Layout and Repaint see the same rows. While a row text
+        // field has focus the order is kept, otherwise keyboard focus would jump to another trolley's field.
+        private void UpdateDisplayOrder()
+        {
+            var eventType = Event.current.type;
+            if (eventType != EventType.Layout && displayOrder.Count > 0)
+                return;
+
+            var trolleys = simulationManager.Trolleys;
+            var editing = GUI.GetNameOfFocusedControl() == RowFieldControlName;
+            if (editing && displayOrder.Count > 0)
+            {
+                displayOrder.RemoveAll(trolley => !IsActive(trolley));
+                foreach (var trolley in trolleys)
+                {
+                    if (!displayOrder.Contains(trolley))
+                        displayOrder.Add(trolley);
+                }
+                return;
+            }
+
+            displayOrder.Clear();
+            displayOrder.AddRange(trolleys);
+            if (sortMode == TrolleySortMode.Id)
+                displayOrder.Sort(CompareById);
+            else if (sortMode == TrolleySortMode.Position)
+                displayOrder.Sort(CompareByBarcode);
+        }
+
+        private int CompareById(TrolleyData left, TrolleyData right)
+        {
+            var leftNumber = IdNumber(left.TrolleyId);
+            var rightNumber = IdNumber(right.TrolleyId);
+            return leftNumber != rightNumber
+                ? leftNumber.CompareTo(rightNumber)
+                : string.CompareOrdinal(left.TrolleyId, right.TrolleyId);
+        }
+
+        private int CompareByBarcode(TrolleyData left, TrolleyData right)
+        {
+            var leftBarcode = simulationManager.GetBarcode(left);
+            var rightBarcode = simulationManager.GetBarcode(right);
+            if (leftBarcode < 0 != rightBarcode < 0)
+                return leftBarcode < 0 ? 1 : -1;
+            return leftBarcode != rightBarcode ? leftBarcode.CompareTo(rightBarcode) : CompareById(left, right);
+        }
+
+        private static int IdNumber(string id)
+        {
+            var value = 0;
+            var hasDigits = false;
+            foreach (var character in id)
+            {
+                if (character < '0' || character > '9')
+                    continue;
+                hasDigits = true;
+                value = Math.Min(int.MaxValue / 10 - 10, value * 10 + (character - '0'));
+            }
+            return hasDigits ? value : int.MaxValue;
         }
 
         private Texture2D CreateSolidTexture(Color color)

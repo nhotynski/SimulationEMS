@@ -62,6 +62,9 @@ namespace IndustrialConveyor.Simulation.Suspension
         /// <summary>Gets the world-height offset from the mathematical path to the overhead rail center.</summary>
         public float TrackElevationMeters => trackElevationMeters;
 
+        /// <summary>Gets or sets the extra height of the trolley above the track while a lift carries it, in meters.</summary>
+        public float VerticalOffsetMeters { get; set; }
+
         private void Awake()
         {
             Initialize();
@@ -180,7 +183,8 @@ namespace IndustrialConveyor.Simulation.Suspension
 
         private Vector3 ToWorldPosition(Transform frame, TrackSample sample, Vector3 localOffset)
         {
-            return frame.TransformPoint(sample.Position + sample.Normal * trackElevationMeters + sample.Rotation * localOffset);
+            return frame.TransformPoint(sample.Position + sample.Normal * trackElevationMeters +
+                                        Vector3.up * VerticalOffsetMeters + sample.Rotation * localOffset);
         }
 
         private static Quaternion ToWorldRotation(Transform frame, TrackSample sample, Vector3 rotationOffsetDegrees)

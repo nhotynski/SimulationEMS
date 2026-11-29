@@ -30,6 +30,9 @@ namespace IndustrialConveyor.Simulation.Movement
         private readonly Dictionary<TrackNode, MergeState> merges = new Dictionary<TrackNode, MergeState>();
         private readonly List<TrolleyData>[] byEdge;
         private readonly List<TrackNode> crossed = new List<TrackNode>();
+        private readonly Dictionary<TrackNode, List<TrolleyData>> carried = new Dictionary<TrackNode, List<TrolleyData>>();
+        private readonly List<TrolleyData> readyBuffer = new List<TrolleyData>();
+        private bool liftsChanged;
         private float[] nextSpeeds = new float[0];
         private float[] advances = new float[0];
         private float[] leaderDistances = new float[0];
@@ -74,7 +77,12 @@ namespace IndustrialConveyor.Simulation.Movement
                 return;
             EnsureBuffers(count);
             RebuildLists(trolleys);
-            UpdateSwitches();
+            UpdateSwitches(deltaTimeSeconds);
+            if (liftsChanged)
+            {
+                RebuildLists(trolleys);
+                liftsChanged = false;
+            }
             UpdateMergeTokens();
 
             for (var i = 0; i < count; i++)
@@ -112,6 +120,11 @@ namespace IndustrialConveyor.Simulation.Movement
                     deltaTimeSeconds);
                 nextSpeeds[i] = nextSpeed;
                 advances[i] = (trolley.ActualSpeedMetersPerSecond + nextSpeed) * 0.5f * deltaTimeSeconds;
+                if (trolley.IsCarried)
+                {
+                    nextSpeeds[i] = 0f;
+                    advances[i] = 0f;
+                }
             }
 
             EnforceSpacing(trolleys, count);
@@ -240,19 +253,36 @@ namespace IndustrialConveyor.Simulation.Movement
             return Mathf.Max(trolley.TrolleyType.BodyLengthMeters, trolley.TrolleyType.WheelbaseMeters) * 0.5f + SwitchLockMarginMeters;
         }
 
-        private void UpdateSwitches()
+        private void UpdateSwitches(float deltaTimeSeconds)
         {
             foreach (var node in network.Nodes)
             {
-                if (node.Kind != TrackNodeKind.Split)
+                if (node.Kind == TrackNodeKind.Merge)
                     continue;
+                if (node.Kind == TrackNodeKind.Transfer && node.HasVerticalMovement)
+                {
+                    UpdateLift(node, deltaTimeSeconds);
+                    continue;
+                }
+
+                // A transfer's own movable track is the first ZoneMeters of each outgoing edge. A trolley that could reach the
+                // switch while it is still moving counts as being on it.
+                var reach = node.Kind == TrackNodeKind.Transfer ? node.ZoneMeters : 0f;
+                if (node.IsSwitchMoving)
+                {
+                    node.IsLocked = !node.StepSwitch(deltaTimeSeconds);
+                    continue;
+                }
 
                 var occupied = false;
                 foreach (var edge in node.InEdges)
                 {
+                    // Trolleys waiting before a transfer that does not connect their edge never enter it, so they must not lock it.
+                    if (node.Kind == TrackNodeKind.Transfer && network.NextEdge(edge) == null)
+                        continue;
                     foreach (var trolley in byEdge[edge.Index])
                     {
-                        if (edge.LengthMeters - trolley.SimulationPositionMeters <= Extent(trolley))
+                        if (edge.LengthMeters - trolley.SimulationPositionMeters <= SwitchReach(trolley))
                             occupied = true;
                     }
                 }
@@ -260,15 +290,120 @@ namespace IndustrialConveyor.Simulation.Movement
                 {
                     foreach (var trolley in byEdge[edge.Index])
                     {
-                        if (trolley.SimulationPositionMeters <= Extent(trolley))
+                        if (trolley.SimulationPositionMeters <= reach + SwitchReach(trolley))
                             occupied = true;
                     }
                 }
 
                 node.IsLocked = occupied;
-                if (!occupied)
-                    node.ApplyRequest();
+                if (!occupied && node.RequestedOutIndex >= 0 && node.RequestedOutIndex != node.SelectedOutIndex)
+                {
+                    node.BeginSwitchMove(node.RequestedOutIndex);
+                    node.IsLocked = true;
+                }
             }
+        }
+
+        private static float SwitchReach(TrolleyData trolley)
+        {
+            return Extent(trolley) + trolley.ActualSpeedMetersPerSecond * TrackNode.SwitchMoveSeconds;
+        }
+
+        /// <summary>
+        /// A lift travels between its levels at a fixed speed. A request starts the move once nothing needs the platform; a
+        /// trolley standing still on the platform of a carry lift is not in the way: it rides along and leaves at the
+        /// level of the exit track.
+        /// </summary>
+        private void UpdateLift(TrackNode node, float deltaTimeSeconds)
+        {
+            if (!carried.TryGetValue(node, out var riders))
+            {
+                riders = new List<TrolleyData>();
+                carried[node] = riders;
+            }
+
+            if (node.IsLiftMoving)
+            {
+                node.IsLocked = true;
+                var fromHeight = node.PositionHeightMeters(node.SelectedOutIndex);
+                if (node.StepLift(deltaTimeSeconds))
+                {
+                    var arrival = node.OutEdges[node.SelectedOutIndex];
+                    foreach (var rider in riders)
+                    {
+                        if (!rider.IsCarried)
+                            continue;
+                        rider.Place(arrival, rider.SimulationPositionMeters);
+                    }
+                    riders.Clear();
+                    liftsChanged = true;
+                }
+                else
+                {
+                    foreach (var rider in riders)
+                        rider.VerticalOffsetMeters = node.LiftHeightMeters - fromHeight;
+                }
+                return;
+            }
+
+            var occupied = false;
+            var ready = readyBuffer;
+            ready.Clear();
+            var carry = node.IsCarryLift;
+            foreach (var edge in node.InEdges)
+            {
+                if (network.NextEdge(edge) == null)
+                    continue;
+                foreach (var trolley in byEdge[edge.Index])
+                {
+                    var remaining = edge.LengthMeters - trolley.SimulationPositionMeters;
+                    if (carry)
+                    {
+                        // Trolleys queued in front of the lift stand still; only one still moving can reach the platform.
+                        if (trolley.ActualSpeedMetersPerSecond > 0.05f && remaining <= Extent(trolley) + StoppingDistance(trolley))
+                            occupied = true;
+                    }
+                    else if (remaining <= Extent(trolley))
+                    {
+                        occupied = true;
+                    }
+                }
+            }
+            for (var position = 0; position < node.OutEdges.Count; position++)
+            {
+                foreach (var trolley in byEdge[node.OutEdges[position].Index])
+                {
+                    if (carry && position == node.CarryEntryPosition && position == node.SelectedOutIndex &&
+                        IsAboardAndStopped(trolley, node))
+                    {
+                        ready.Add(trolley);
+                        continue;
+                    }
+                    if (trolley.SimulationPositionMeters <= node.ZoneMeters + Extent(trolley))
+                        occupied = true;
+                }
+            }
+
+            node.IsLocked = occupied;
+            if (occupied || node.RequestedOutIndex < 0 || node.RequestedOutIndex == node.SelectedOutIndex)
+                return;
+
+            node.BeginLiftMove(node.RequestedOutIndex);
+            node.IsLocked = true;
+            riders.Clear();
+            foreach (var trolley in ready)
+            {
+                trolley.IsCarried = true;
+                riders.Add(trolley);
+            }
+        }
+
+        private static bool IsAboardAndStopped(TrolleyData trolley, TrackNode node)
+        {
+            // Rear and center are on the platform; a stopped trolley may overhang its far end by a few centimeters.
+            var half = trolley.TrolleyType.BodyLengthMeters * 0.5f;
+            var position = trolley.SimulationPositionMeters;
+            return trolley.ActualSpeedMetersPerSecond < 0.05f && position - half >= -0.05f && position <= node.ZoneMeters;
         }
 
         private void UpdateMergeTokens()

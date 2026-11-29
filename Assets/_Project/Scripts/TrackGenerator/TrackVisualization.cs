@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using IndustrialConveyor.Simulation.Core;
+using IndustrialConveyor.Simulation.Movement;
 using IndustrialConveyor.Simulation.Track;
 using UnityEngine;
 
@@ -10,6 +11,37 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
     [RequireComponent(typeof(MeshFilter), typeof(MeshRenderer))]
     public sealed class TrackVisualization : MonoBehaviour
     {
+        private sealed class LiftPlatformVisual
+        {
+            public TrackNode Node;
+            public GameObject GameObject;
+            public Mesh Mesh;
+            public float BaseHeight;
+        }
+
+        /// <summary>The movable rail piece of a switch: it takes the shape of the selected position and slides between positions.</summary>
+        private sealed class SwitchPiece
+        {
+            public TrackNode Node;
+            public bool IsMerge;
+            public float Length;
+            public GameObject GameObject;
+            public Mesh Mesh;
+            public Vector3[][] Points;
+            public Vector3[][] Rights;
+            public Vector3[] Centers;
+            public Vector3[] Vertices;
+            public int DrawnFrom = -1;
+            public int DrawnTo = -1;
+            public float DrawnProgress = -1f;
+            public int VisualFrom;
+            public int VisualTo;
+            public float VisualProgress = 1f;
+        }
+
+        private const float MaximumSwitchPieceMeters = 1f;
+        private const int SwitchPieceSamples = 4;
+
         [SerializeField] private TrackConfiguration configuration;
         [SerializeField, Min(0.1f)] private float railHeightMeters = 8f;
         [SerializeField, Min(0.01f)] private float railWidthMeters = 0.3f;
@@ -29,9 +61,17 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
         private Material generatedRailMaterial;
         private Material generatedSupportMaterial;
         private Material generatedFloorMaterial;
+        private readonly List<LiftPlatformVisual> liftPlatforms = new List<LiftPlatformVisual>();
+        private readonly List<SwitchPiece> switchPieces = new List<SwitchPiece>();
+        private readonly Dictionary<TrackEdge, float> pieceStartMeters = new Dictionary<TrackEdge, float>();
+        private readonly Dictionary<TrackEdge, float> pieceEndMeters = new Dictionary<TrackEdge, float>();
+        private TrolleySimulationManager simulationManager;
 
         /// <summary>Gets the assigned source-of-truth track definition.</summary>
         public TrackConfiguration Configuration => configuration;
+
+        /// <summary>Gets the height of the rail above the mathematical track in meters.</summary>
+        public float RailHeightMeters => railHeightMeters;
 
         /// <summary>Gets the track network the mesh was built from (null when nothing can be drawn).</summary>
         public TrackNetwork Network { get; private set; }
@@ -52,6 +92,79 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
             DestroyGeneratedAssets();
         }
 
+        private void Update()
+        {
+            if (!Application.isPlaying)
+                return;
+
+            // The platform follows the lift height the simulation computes, so carried trolleys ride on it.
+            foreach (var platform in liftPlatforms)
+            {
+                platform.GameObject.transform.localPosition =
+                    Vector3.up * (platform.Node.LiftHeightMeters - platform.BaseHeight);
+            }
+
+            foreach (var piece in switchPieces)
+                UpdateSwitchPiece(piece, Time.deltaTime);
+        }
+
+        private void UpdateSwitchPiece(SwitchPiece piece, float deltaTimeSeconds)
+        {
+            int from;
+            int to;
+            float progress;
+            if (!piece.IsMerge)
+            {
+                var node = piece.Node;
+                from = node.IsSwitchMoving ? node.MoveFromIndex : node.SelectedOutIndex;
+                to = node.IsSwitchMoving ? node.MoveToIndex : node.SelectedOutIndex;
+                progress = node.IsSwitchMoving ? Smooth(node.MoveProgress) : 1f;
+            }
+            else
+            {
+                // A merge has no stored position: its piece follows the input that has the right of way.
+                var target = MergeTargetInput(piece);
+                if (target != piece.VisualTo)
+                {
+                    piece.VisualFrom = piece.VisualTo;
+                    piece.VisualTo = target;
+                    piece.VisualProgress = 0f;
+                }
+                piece.VisualProgress = Mathf.Min(1f, piece.VisualProgress + deltaTimeSeconds / TrackNode.SwitchMoveSeconds);
+                from = piece.VisualFrom;
+                to = piece.VisualTo;
+                progress = Smooth(piece.VisualProgress);
+            }
+
+            if (from == piece.DrawnFrom && to == piece.DrawnTo && Mathf.Approximately(progress, piece.DrawnProgress))
+                return;
+            PoseSwitchPiece(piece, from, to, progress);
+        }
+
+        private int MergeTargetInput(SwitchPiece piece)
+        {
+            var node = piece.Node;
+            if (node.ManualInIndex >= 0)
+                return node.ManualInIndex;
+            if (simulationManager == null)
+                simulationManager = FindAnyObjectByType<TrolleySimulationManager>();
+            var holder = simulationManager != null && simulationManager.Traffic != null
+                ? simulationManager.Traffic.GetMergeRightOfWay(node)
+                : null;
+            for (var i = 0; i < node.InEdges.Count; i++)
+            {
+                if (node.InEdges[i] == holder)
+                    return i;
+            }
+            return piece.VisualTo;
+        }
+
+        private static float Smooth(float value)
+        {
+            value = Mathf.Clamp01(value);
+            return value * value * (3f - 2f * value);
+        }
+
         /// <summary>Rebuilds visual geometry without changing the source configuration.</summary>
         public void Rebuild()
         {
@@ -60,12 +173,72 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
             if (Network == null)
                 return;
 
+            PlanSwitchPieces();
             generatedMesh = BuildMesh();
             GetComponent<MeshFilter>().sharedMesh = generatedMesh;
 
             var renderer = GetComponent<MeshRenderer>();
             CreateMaterials();
             renderer.sharedMaterials = new[] { generatedRailMaterial, generatedSupportMaterial, generatedFloorMaterial };
+            CreateLiftPlatforms();
+            CreateSwitchPieces();
+        }
+
+        // Finds the switches that get a movable rail piece and the first/last meters of their edges the piece replaces.
+        private void PlanSwitchPieces()
+        {
+            switchPieces.Clear();
+            pieceStartMeters.Clear();
+            pieceEndMeters.Clear();
+            foreach (var node in Network.Nodes)
+            {
+                if (node.Kind == TrackNodeKind.Merge)
+                {
+                    if (node.InEdges.Count < 2)
+                        continue;
+                    var length = float.PositiveInfinity;
+                    foreach (var edge in node.InEdges)
+                        length = Mathf.Min(length, EdgeEndSegmentLength(edge, node));
+                    length = Mathf.Min(length, MaximumSwitchPieceMeters);
+                    if (length < 0.05f)
+                        continue;
+                    foreach (var edge in node.InEdges)
+                        pieceEndMeters[edge] = Mathf.Max(length, pieceEndMeters.TryGetValue(edge, out var known) ? known : 0f);
+                    switchPieces.Add(new SwitchPiece { Node = node, IsMerge = true, Length = length });
+                }
+                else if (node.Kind == TrackNodeKind.Split || !node.HasVerticalMovement)
+                {
+                    if (node.OutEdges.Count < 2)
+                        continue;
+                    var length = float.PositiveInfinity;
+                    foreach (var edge in node.OutEdges)
+                        length = Mathf.Min(length, EdgeStartSegmentLength(edge, node));
+                    if (node.Kind == TrackNodeKind.Split)
+                        length = Mathf.Min(length, MaximumSwitchPieceMeters);
+                    if (length < 0.05f || float.IsInfinity(length))
+                        continue;
+                    foreach (var edge in node.OutEdges)
+                        pieceStartMeters[edge] = Mathf.Max(length, pieceStartMeters.TryGetValue(edge, out var known) ? known : 0f);
+                    switchPieces.Add(new SwitchPiece { Node = node, Length = length });
+                }
+            }
+        }
+
+        private static float EdgeStartSegmentLength(TrackEdge edge, TrackNode node)
+        {
+            var segments = edge.Path.Segments;
+            return segments.Count > 0 && string.Equals(segments[0].Label, node.Name, System.StringComparison.OrdinalIgnoreCase)
+                ? segments[0].LengthMeters
+                : 0f;
+        }
+
+        private static float EdgeEndSegmentLength(TrackEdge edge, TrackNode node)
+        {
+            var segments = edge.Path.Segments;
+            return segments.Count > 0 &&
+                   string.Equals(segments[segments.Count - 1].Label, node.Name, System.StringComparison.OrdinalIgnoreCase)
+                ? segments[segments.Count - 1].LengthMeters
+                : 0f;
         }
 
         private Mesh BuildMesh()
@@ -78,13 +251,29 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
             foreach (var edge in Network.Edges)
             {
                 var renderablePath = edge.Path;
+                var liftNode = edge.StartNode != null && edge.StartNode.HasVerticalMovement
+                    ? edge.StartNode
+                    : null;
+                pieceStartMeters.TryGetValue(edge, out var skipStart);
+                pieceEndMeters.TryGetValue(edge, out var skipEnd);
+                var edgeLength = renderablePath.TotalLengthMeters;
                 foreach (var segment in renderablePath.Segments)
                 {
-                    var steps = Mathf.Max(1, Mathf.CeilToInt(segment.LengthMeters / Mathf.Max(0.1f, railSampleSpacingMeters)));
-                    var previous = segment.SampleAt(0f);
+                    if (liftNode != null && segment.StartDistanceMeters < 0.001f &&
+                        string.Equals(segment.Label, liftNode.Name, System.StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    // The movable piece of a switch is drawn separately, so its meters are left out of the fixed rail.
+                    var rangeStart = Mathf.Max(0f, skipStart - segment.StartDistanceMeters);
+                    var rangeEnd = Mathf.Min(segment.LengthMeters, edgeLength - skipEnd - segment.StartDistanceMeters);
+                    if (rangeEnd - rangeStart < 0.001f)
+                        continue;
+
+                    var steps = Mathf.Max(1, Mathf.CeilToInt((rangeEnd - rangeStart) / Mathf.Max(0.1f, railSampleSpacingMeters)));
+                    var previous = segment.SampleAt(rangeStart);
                     for (var step = 1; step <= steps; step++)
                     {
-                        var current = segment.SampleAt(segment.LengthMeters * step / steps);
+                        var current = segment.SampleAt(rangeStart + (rangeEnd - rangeStart) * step / steps);
                         AddRailSection(previous, current, vertices, railTriangles);
                         previous = current;
                     }
@@ -96,10 +285,15 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
                 for (var i = 0; i <= supportCount; i++)
                 {
                     var distance = Mathf.Min(i * supportSpacingMeters, renderablePath.TotalLengthMeters);
+                    if (liftNode != null && distance <= liftNode.ZoneMeters + 0.01f)
+                        continue;
                     AddSupport(renderablePath.SampleAtDistance(distance), vertices, supportTriangles);
                 }
                 if (supportCount == 0 || supportCount * supportSpacingMeters < renderablePath.TotalLengthMeters - 0.01f)
-                    AddSupport(renderablePath.SampleAtDistance(renderablePath.TotalLengthMeters), vertices, supportTriangles);
+                {
+                    if (liftNode == null || renderablePath.TotalLengthMeters > liftNode.ZoneMeters + 0.01f)
+                        AddSupport(renderablePath.SampleAtDistance(renderablePath.TotalLengthMeters), vertices, supportTriangles);
+                }
             }
 
             AddFloor(Network, vertices, floorTriangles);
@@ -115,6 +309,167 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
             mesh.SetTriangles(railTriangles, 0);
             mesh.SetTriangles(supportTriangles, 1);
             mesh.SetTriangles(floorTriangles, 2);
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        private void CreateSwitchPieces()
+        {
+            if (generatedRailMaterial == null)
+                return;
+
+            var lift = Vector3.up * railHeightMeters;
+            foreach (var piece in switchPieces)
+            {
+                var edges = piece.IsMerge ? piece.Node.InEdges : piece.Node.OutEdges;
+                var positions = edges.Count;
+                piece.Points = new Vector3[positions][];
+                piece.Rights = new Vector3[positions][];
+                piece.Centers = new Vector3[positions];
+                for (var k = 0; k < positions; k++)
+                {
+                    var edge = edges[k];
+                    piece.Points[k] = new Vector3[SwitchPieceSamples + 1];
+                    piece.Rights[k] = new Vector3[SwitchPieceSamples + 1];
+                    var center = Vector3.zero;
+                    for (var i = 0; i <= SwitchPieceSamples; i++)
+                    {
+                        var along = piece.Length * i / SwitchPieceSamples;
+                        var meters = piece.IsMerge ? edge.LengthMeters - piece.Length + along : along;
+                        var sample = edge.SampleAt(meters);
+                        piece.Points[k][i] = sample.Position + lift;
+                        piece.Rights[k][i] = sample.Right;
+                        center += piece.Points[k][i];
+                    }
+                    piece.Centers[k] = center / (SwitchPieceSamples + 1);
+                }
+
+                piece.Vertices = new Vector3[(SwitchPieceSamples + 1) * 4];
+                var triangles = new List<int>();
+                for (var i = 0; i < SwitchPieceSamples; i++)
+                {
+                    var start = i * 4;
+                    var end = (i + 1) * 4;
+                    for (var side = 0; side < 4; side++)
+                    {
+                        var next = (side + 1) % 4;
+                        AddQuad(start + side, start + next, end + next, end + side, triangles);
+                    }
+                }
+
+                piece.Mesh = new Mesh { name = "Generated switch " + piece.Node.Name, hideFlags = HideFlags.DontSave };
+                piece.Mesh.MarkDynamic();
+                piece.Mesh.vertices = piece.Vertices;
+                piece.Mesh.SetTriangles(triangles, 0);
+                piece.GameObject = new GameObject("Movable switch " + piece.Node.Name, typeof(MeshFilter), typeof(MeshRenderer))
+                {
+                    hideFlags = HideFlags.DontSave
+                };
+                piece.GameObject.transform.SetParent(transform, false);
+                piece.GameObject.GetComponent<MeshFilter>().sharedMesh = piece.Mesh;
+                piece.GameObject.GetComponent<MeshRenderer>().sharedMaterial = generatedRailMaterial;
+
+                if (piece.IsMerge)
+                {
+                    piece.VisualTo = Mathf.Clamp(piece.Node.PriorityInIndex, 0, positions - 1);
+                    piece.VisualFrom = piece.VisualTo;
+                    piece.VisualProgress = 1f;
+                    PoseSwitchPiece(piece, piece.VisualFrom, piece.VisualTo, 1f);
+                }
+                else
+                {
+                    var selected = Mathf.Clamp(piece.Node.SelectedOutIndex, 0, positions - 1);
+                    PoseSwitchPiece(piece, selected, selected, 1f);
+                }
+            }
+        }
+
+        // Every point of the piece slides from its place in position <from> to its place in position <to>: the piece
+        // centers travel in a straight line and the shape around the center turns from one alignment to the other.
+        private void PoseSwitchPiece(SwitchPiece piece, int from, int to, float progress)
+        {
+            var center = Vector3.Lerp(piece.Centers[from], piece.Centers[to], progress);
+            var halfWidth = railWidthMeters * 0.5f;
+            var halfHeight = railThicknessMeters * 0.5f;
+            for (var i = 0; i <= SwitchPieceSamples; i++)
+            {
+                var point = center + Blend(piece.Points[from][i] - piece.Centers[from],
+                    piece.Points[to][i] - piece.Centers[to], progress);
+                var right = Blend(piece.Rights[from][i], piece.Rights[to][i], progress).normalized;
+                if (right.sqrMagnitude < 0.5f)
+                    right = piece.Rights[from][i];
+                var first = i * 4;
+                piece.Vertices[first] = point - right * halfWidth - Vector3.up * halfHeight;
+                piece.Vertices[first + 1] = point + right * halfWidth - Vector3.up * halfHeight;
+                piece.Vertices[first + 2] = point + right * halfWidth + Vector3.up * halfHeight;
+                piece.Vertices[first + 3] = point - right * halfWidth + Vector3.up * halfHeight;
+            }
+
+            piece.Mesh.vertices = piece.Vertices;
+            piece.Mesh.RecalculateNormals();
+            piece.Mesh.RecalculateBounds();
+            piece.DrawnFrom = from;
+            piece.DrawnTo = to;
+            piece.DrawnProgress = progress;
+        }
+
+        private static Vector3 Blend(Vector3 from, Vector3 to, float progress)
+        {
+            if (from.sqrMagnitude < 0.000001f || to.sqrMagnitude < 0.000001f)
+                return Vector3.Lerp(from, to, progress);
+            return Vector3.Slerp(from, to, progress);
+        }
+
+        private void CreateLiftPlatforms()
+        {
+            if (generatedRailMaterial == null)
+                return;
+
+            foreach (var node in Network.Nodes)
+            {
+                if (!node.HasVerticalMovement || node.OutEdges.Count == 0)
+                    continue;
+
+                var baseEdge = node.OutEdges[0];
+                var baseHeight = baseEdge.SampleAt(0f).Position.y;
+                var mesh = BuildLiftPlatformMesh(baseEdge, node.ZoneMeters);
+                var platformObject = new GameObject("Animated lift " + node.Name, typeof(MeshFilter), typeof(MeshRenderer))
+                {
+                    hideFlags = HideFlags.DontSave
+                };
+                platformObject.transform.SetParent(transform, false);
+                platformObject.GetComponent<MeshFilter>().sharedMesh = mesh;
+                platformObject.GetComponent<MeshRenderer>().sharedMaterial = generatedRailMaterial;
+
+                platformObject.transform.localPosition = Vector3.up * (node.LiftHeightMeters - baseHeight);
+                liftPlatforms.Add(new LiftPlatformVisual
+                {
+                    Node = node,
+                    GameObject = platformObject,
+                    Mesh = mesh,
+                    BaseHeight = baseHeight
+                });
+            }
+        }
+
+        private Mesh BuildLiftPlatformMesh(TrackEdge edge, float lengthMeters)
+        {
+            var vertices = new List<Vector3>();
+            var triangles = new List<int>();
+            var length = Mathf.Min(lengthMeters, edge.LengthMeters);
+            var steps = Mathf.Max(1, Mathf.CeilToInt(length / Mathf.Max(0.1f, railSampleSpacingMeters)));
+            var previous = edge.SampleAt(0f);
+            for (var step = 1; step <= steps; step++)
+            {
+                var current = edge.SampleAt(length * step / steps);
+                AddRailSection(previous, current, vertices, triangles);
+                previous = current;
+            }
+
+            var mesh = new Mesh { name = "Generated Lift Track " + edge.Name, hideFlags = HideFlags.DontSave };
+            mesh.SetVertices(vertices);
+            mesh.SetTriangles(triangles, 0);
             mesh.RecalculateNormals();
             mesh.RecalculateBounds();
             return mesh;
@@ -172,15 +527,16 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
 
         private void AddSupport(TrackSample sample, List<Vector3> vertices, List<int> triangles)
         {
-            var top = railHeightMeters + railThicknessMeters + 0.35f;
+            var ground = new Vector3(sample.Position.x, 0f, sample.Position.z);
+            var top = sample.Position.y + railHeightMeters + railThicknessMeters + 0.35f;
             var postHeight = Mathf.Max(0.1f, top);
-            var postCenter = Vector3.up * (postHeight * 0.5f);
+            var postCenter = ground + Vector3.up * (postHeight * 0.5f);
             var halfSpan = supportSpanMeters * 0.5f;
             AddBox(postCenter - sample.Right * halfSpan, sample.Right, sample.Tangent,
                 supportWidthMeters, postHeight, supportDepthMeters, vertices, triangles);
             AddBox(postCenter + sample.Right * halfSpan, sample.Right, sample.Tangent,
                 supportWidthMeters, postHeight, supportDepthMeters, vertices, triangles);
-            AddBox(Vector3.up * top, sample.Right, sample.Tangent,
+            AddBox(ground + Vector3.up * top, sample.Right, sample.Tangent,
                 supportSpanMeters + supportWidthMeters, supportWidthMeters, supportDepthMeters,
                 vertices, triangles);
         }
@@ -283,6 +639,20 @@ namespace IndustrialConveyor.Simulation.TrackGenerator
 
         private void DestroyGeneratedAssets()
         {
+            foreach (var piece in switchPieces)
+            {
+                DestroyGeneratedObject(piece.GameObject);
+                DestroyGeneratedObject(piece.Mesh);
+            }
+            switchPieces.Clear();
+
+            foreach (var platform in liftPlatforms)
+            {
+                DestroyGeneratedObject(platform.GameObject);
+                DestroyGeneratedObject(platform.Mesh);
+            }
+            liftPlatforms.Clear();
+
             var filter = GetComponent<MeshFilter>();
             if (generatedMesh != null)
             {

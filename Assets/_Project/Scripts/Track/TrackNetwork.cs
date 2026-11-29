@@ -4,14 +4,20 @@ using UnityEngine;
 
 namespace IndustrialConveyor.Simulation.Track
 {
-    /// <summary>Distinguishes the two kinds of switch node in a track network.</summary>
+    /// <summary>Distinguishes the kinds of switch node in a track network.</summary>
     public enum TrackNodeKind
     {
         /// <summary>One incoming edge, several outgoing edges; the active one is selectable.</summary>
         Split,
 
         /// <summary>Several incoming edges merging into one outgoing edge.</summary>
-        Merge
+        Merge,
+
+        /// <summary>
+        /// A movable track (lift, shuttle, rotary, linear): position k joins incoming edge k to outgoing edge k. Only the
+        /// selected position is connected; an incoming edge of another position ends there.
+        /// </summary>
+        Transfer
     }
 
     /// <summary>A position on a track edge.</summary>
@@ -80,14 +86,207 @@ namespace IndustrialConveyor.Simulation.Track
         /// <summary>Gets whether the switch is held because a trolley occupies it.</summary>
         public bool IsLocked { get; internal set; }
 
-        /// <summary>Gets the outgoing edge trolleys currently take.</summary>
-        public TrackEdge ActiveOutEdge => outEdges.Count == 0 ? null : outEdges[Kind == TrackNodeKind.Split ? SelectedOutIndex : 0];
+        /// <summary>Gets the outgoing edge trolleys currently take (for a transfer: that of the selected position); null while it moves.</summary>
+        public TrackEdge ActiveOutEdge =>
+            outEdges.Count == 0 || IsMoving ? null : outEdges[Kind == TrackNodeKind.Merge ? 0 : SelectedOutIndex];
+
+        /// <summary>Time a split switch or a shuttle, rotary or linear track needs to move to another position.</summary>
+        public const float SwitchMoveSeconds = 0.5f;
+
+        /// <summary>Gets whether a lift or a movable switch is travelling to another position.</summary>
+        public bool IsMoving => IsLiftMoving || IsSwitchMoving;
+
+        /// <summary>Gets whether a switch (not a lift) is moving to another position.</summary>
+        public bool IsSwitchMoving { get; private set; }
+
+        /// <summary>Gets the position a moving switch leaves.</summary>
+        public int MoveFromIndex { get; private set; }
+
+        /// <summary>Gets the position a moving switch travels to.</summary>
+        public int MoveToIndex { get; private set; }
+
+        /// <summary>Gets how far a moving switch has travelled, 0 to 1.</summary>
+        public float MoveProgress { get; private set; }
+
+        internal void BeginSwitchMove(int target)
+        {
+            MoveFromIndex = SelectedOutIndex;
+            MoveToIndex = target;
+            MoveProgress = 0f;
+            IsSwitchMoving = true;
+        }
+
+        /// <summary>Advances a moving switch; returns true on the step in which it arrives and takes its new position.</summary>
+        internal bool StepSwitch(float deltaTimeSeconds)
+        {
+            if (!IsSwitchMoving)
+                return false;
+            MoveProgress = Mathf.Min(1f, MoveProgress + deltaTimeSeconds / SwitchMoveSeconds);
+            if (MoveProgress < 1f)
+                return false;
+
+            SelectedOutIndex = MoveToIndex;
+            if (RequestedOutIndex == MoveToIndex)
+                RequestedOutIndex = -1;
+            IsSwitchMoving = false;
+            return true;
+        }
+
+        private readonly List<int> inPositions = new List<int>();
+
+        /// <summary>Gets, for a transfer, the position index of each incoming edge (parallel to <see cref="InEdges"/>).</summary>
+        public IReadOnlyList<int> InPositions => inPositions;
+
+        /// <summary>Gets whether this transfer has vertically separated positions on the same rail alignment.</summary>
+        public bool HasVerticalMovement
+        {
+            get
+            {
+                if (verticalState == 0)
+                    verticalState = ComputeVerticalMovement() ? 1 : 2;
+                return verticalState == 1;
+            }
+        }
+
+        private int verticalState;
+
+        /// <summary>Lift travel speed in meters per second.</summary>
+        public const float LiftSpeedMetersPerSecond = 2f;
+
+        /// <summary>
+        /// Gets the position at which trolleys board a lift whose entry and exit tracks sit at different levels, or -1.
+        /// The lift carries the trolley to <see cref="CarryExitPosition"/> before it leaves.
+        /// </summary>
+        public int CarryEntryPosition { get; private set; } = -1;
+
+        /// <summary>Gets the position at which a carried trolley leaves the lift, or -1.</summary>
+        public int CarryExitPosition { get; private set; } = -1;
+
+        /// <summary>Gets whether trolleys enter and leave this lift at different levels.</summary>
+        public bool IsCarryLift => CarryEntryPosition >= 0 && CarryExitPosition >= 0;
+
+        /// <summary>Gets the current height of the lift platform in meters (it follows the selected position while moving).</summary>
+        public float LiftHeightMeters { get; private set; }
+
+        /// <summary>Gets whether the lift platform is travelling to another position.</summary>
+        public bool IsLiftMoving { get; private set; }
+
+        /// <summary>Gets the position the moving lift travels to, or -1.</summary>
+        public int LiftTargetIndex { get; private set; } = -1;
+
+        /// <summary>Gets the platform height of a transfer position in meters.</summary>
+        public float PositionHeightMeters(int position)
+        {
+            return Kind == TrackNodeKind.Transfer && position >= 0 && position < outEdges.Count
+                ? outEdges[position].SampleAt(0f).Position.y
+                : 0f;
+        }
+
+        private bool ComputeVerticalMovement()
+        {
+            if (Kind != TrackNodeKind.Transfer || outEdges.Count < 2)
+                return false;
+
+            var first = outEdges[0].SampleAt(0f);
+            var hasDifferentHeight = false;
+            for (var i = 1; i < outEdges.Count; i++)
+            {
+                var sample = outEdges[i].SampleAt(0f);
+                if (Mathf.Abs(sample.Position.x - first.Position.x) > 0.02f ||
+                    Mathf.Abs(sample.Position.z - first.Position.z) > 0.02f ||
+                    Vector3.Dot(sample.Tangent, first.Tangent) < 0.999f)
+                    return false;
+                if (Mathf.Abs(sample.Position.y - first.Position.y) > 0.01f)
+                    hasDifferentHeight = true;
+            }
+            return hasDifferentHeight;
+        }
+
+        internal void SetCarry(int entryPosition, int exitPosition)
+        {
+            CarryEntryPosition = entryPosition;
+            CarryExitPosition = exitPosition;
+        }
+
+        internal void BeginLiftMove(int target)
+        {
+            LiftTargetIndex = target;
+            IsLiftMoving = true;
+        }
+
+        /// <summary>Moves the platform towards its target; returns true on the step in which it arrives.</summary>
+        internal bool StepLift(float deltaTimeSeconds)
+        {
+            if (!IsLiftMoving)
+                return false;
+            var targetHeight = PositionHeightMeters(LiftTargetIndex);
+            LiftHeightMeters = Mathf.MoveTowards(LiftHeightMeters, targetHeight, LiftSpeedMetersPerSecond * deltaTimeSeconds);
+            if (!Mathf.Approximately(LiftHeightMeters, targetHeight))
+                return false;
+
+            SelectedOutIndex = LiftTargetIndex;
+            if (RequestedOutIndex == LiftTargetIndex)
+                RequestedOutIndex = -1;
+            IsLiftMoving = false;
+            LiftTargetIndex = -1;
+            return true;
+        }
+
+        /// <summary>Finds the nearest higher (direction 1) or lower (direction -1) vertical transfer position.</summary>
+        public bool TryGetAdjacentVerticalPosition(int direction, out int position)
+        {
+            position = -1;
+            if ((direction != -1 && direction != 1) || !HasVerticalMovement ||
+                SelectedOutIndex < 0 || SelectedOutIndex >= outEdges.Count)
+                return false;
+
+            var currentHeight = outEdges[SelectedOutIndex].SampleAt(0f).Position.y;
+            var nearestDifference = float.PositiveInfinity;
+            for (var i = 0; i < outEdges.Count; i++)
+            {
+                var difference = outEdges[i].SampleAt(0f).Position.y - currentHeight;
+                if (difference * direction <= 0.01f || Mathf.Abs(difference) >= nearestDifference)
+                    continue;
+                nearestDifference = Mathf.Abs(difference);
+                position = i;
+            }
+            return position >= 0;
+        }
+
+        /// <summary>For a transfer: the outgoing edge an incoming edge continues on, or null when its position is not selected.</summary>
+        public TrackEdge TransferTarget(TrackEdge incoming)
+        {
+            if (IsMoving)
+                return null;
+            var index = inEdges.IndexOf(incoming);
+            if (index < 0)
+                return null;
+            var position = inPositions[index];
+            return position == SelectedOutIndex && position < outEdges.Count ? outEdges[position] : null;
+        }
+
+        /// <summary>For a transfer: the incoming edge that feeds an outgoing edge, or null when none is connected there.</summary>
+        public TrackEdge TransferSource(TrackEdge outgoing)
+        {
+            var position = outEdges.IndexOf(outgoing);
+            if (position < 0)
+                return null;
+            for (var i = 0; i < inEdges.Count; i++)
+            {
+                if (inPositions[i] == position)
+                    return inEdges[i];
+            }
+            return null;
+        }
 
         /// <summary>Gets a short label for each outgoing edge, for example "Q0 branch".</summary>
         public IReadOnlyList<string> OutLabels { get; internal set; } = Array.Empty<string>();
 
         /// <summary>Marks "no pending input change".</summary>
         public const int NoRequest = int.MinValue;
+
+        /// <summary>Gets the default outgoing index of a split (from the layout's SwitchZeroPosIndex).</summary>
+        public int DefaultOutIndex { get; internal set; } = -1;
 
         /// <summary>Gets the incoming edge index a merge is held open for, or -1 for automatic right of way.</summary>
         public int ManualInIndex { get; private set; } = -1;
@@ -127,11 +326,11 @@ namespace IndustrialConveyor.Simulation.Track
             RequestedInIndex = NoRequest;
         }
 
-        /// <summary>Asks a split to switch; it is applied as soon as no trolley occupies the switch.</summary>
+        /// <summary>Asks a split or transfer to switch; it is applied as soon as no trolley occupies it.</summary>
         public void RequestOutIndex(int outIndex)
         {
-            if (Kind != TrackNodeKind.Split)
-                throw new InvalidOperationException($"{Name} is a merge and has no selectable state.");
+            if (Kind == TrackNodeKind.Merge)
+                throw new InvalidOperationException($"{Name} is a merge and has no selectable exit.");
             if (outIndex < 0 || outIndex >= outEdges.Count)
                 throw new ArgumentOutOfRangeException(nameof(outIndex));
             RequestedOutIndex = outIndex == SelectedOutIndex ? -1 : outIndex;
@@ -140,12 +339,16 @@ namespace IndustrialConveyor.Simulation.Track
         /// <summary>Switches immediately regardless of occupancy (initial setup and tests).</summary>
         public void ForceOutIndex(int outIndex)
         {
-            if (Kind != TrackNodeKind.Split)
-                throw new InvalidOperationException($"{Name} is a merge and has no selectable state.");
+            if (Kind == TrackNodeKind.Merge)
+                throw new InvalidOperationException($"{Name} is a merge and has no selectable exit.");
             if (outIndex < 0 || outIndex >= outEdges.Count)
                 throw new ArgumentOutOfRangeException(nameof(outIndex));
             SelectedOutIndex = outIndex;
             RequestedOutIndex = -1;
+            IsLiftMoving = false;
+            IsSwitchMoving = false;
+            LiftTargetIndex = -1;
+            LiftHeightMeters = PositionHeightMeters(outIndex);
         }
 
         internal void ApplyRequest()
@@ -156,7 +359,12 @@ namespace IndustrialConveyor.Simulation.Track
             RequestedOutIndex = -1;
         }
 
-        internal void AddIn(TrackEdge edge) { inEdges.Add(edge); }
+        internal void AddIn(TrackEdge edge, int position = 0)
+        {
+            inEdges.Add(edge);
+            inPositions.Add(position);
+        }
+
         internal void AddOut(TrackEdge edge) { outEdges.Add(edge); }
     }
 
@@ -203,6 +411,18 @@ namespace IndustrialConveyor.Simulation.Track
 
         /// <summary>Gets whether any part of this edge carries a code strip.</summary>
         public bool HasBarcode => barcodeStarts != null;
+
+        /// <summary>Gets the code strip range (mm) of one path segment; false when the segment has no strip.</summary>
+        public bool TryGetSegmentBarcodeRange(int segmentIndex, out int start, out int stop)
+        {
+            start = -1;
+            stop = -1;
+            if (barcodeStarts == null || segmentIndex < 0 || segmentIndex >= barcodeStarts.Length)
+                return false;
+            start = barcodeStarts[segmentIndex];
+            stop = barcodeStops[segmentIndex];
+            return start >= 0 && stop >= 0;
+        }
 
         internal void SetBarcodes(int[] starts, int[] stops)
         {
@@ -310,7 +530,7 @@ namespace IndustrialConveyor.Simulation.Track
             {
                 route.Add(current);
                 MainRouteLengthMeters += current.LengthMeters;
-                current = NextEdge(current);
+                current = RouteNext(current);
             }
             mainRoute = route.ToArray();
             IsMainRouteClosed = current == edges[0];
@@ -343,24 +563,55 @@ namespace IndustrialConveyor.Simulation.Track
         /// <summary>Gets the edges of the main route in travel order.</summary>
         public IReadOnlyList<TrackEdge> MainRoute => mainRoute;
 
-        /// <summary>Sets every split to its default state (the straight exit) and every merge to automatic right of way.</summary>
+        /// <summary>Sets every split/transfer to its default state (layout zero position) and every merge to automatic right of way.</summary>
         public void ResetSwitches()
         {
             foreach (var node in nodes)
             {
-                if (node.Kind == TrackNodeKind.Split && node.OutEdges.Count > 0)
-                    node.ForceOutIndex(node.OutEdges.Count - 1);
+                if (node.Kind != TrackNodeKind.Merge && node.OutEdges.Count > 0)
+                    node.ForceOutIndex(node.DefaultOutIndex >= 0 && node.DefaultOutIndex < node.OutEdges.Count
+                        ? node.DefaultOutIndex
+                        : node.OutEdges.Count - 1);
                 else if (node.Kind == TrackNodeKind.Merge)
                     node.ForceInIndex(-1);
             }
         }
 
-        /// <summary>Gets the edge trolleys take after <paramref name="edge"/>, or null at a dead end.</summary>
+        /// <summary>
+        /// The edge after <paramref name="edge"/> along the track as laid out: like <see cref="NextEdge"/>, but a lift that
+        /// carries trolleys from its entry level to its exit level counts as connected whatever its current position.
+        /// </summary>
+        private TrackEdge RouteNext(TrackEdge edge)
+        {
+            var node = edge.IsRing ? null : edge.EndNode;
+            if (node != null && node.IsCarryLift)
+            {
+                var index = IndexOfEdge(node.InEdges, edge);
+                if (index >= 0 && node.InPositions[index] == node.CarryEntryPosition)
+                    return node.OutEdges[node.CarryExitPosition];
+            }
+            return NextEdge(edge);
+        }
+
+        private static int IndexOfEdge(IReadOnlyList<TrackEdge> list, TrackEdge edge)
+        {
+            for (var i = 0; i < list.Count; i++)
+            {
+                if (list[i] == edge)
+                    return i;
+            }
+            return -1;
+        }
+
+        /// <summary>Gets the edge trolleys take after <paramref name="edge"/>, or null at a dead end or an unselected transfer position.</summary>
         public TrackEdge NextEdge(TrackEdge edge)
         {
             if (edge.IsRing)
                 return edge;
-            return edge.EndNode == null ? null : edge.EndNode.ActiveOutEdge;
+            var node = edge.EndNode;
+            if (node == null)
+                return null;
+            return node.Kind == TrackNodeKind.Transfer ? node.TransferTarget(edge) : node.ActiveOutEdge;
         }
 
         /// <summary>Gets the edge normally preceding <paramref name="edge"/>, or null at a free start.</summary>
@@ -371,6 +622,8 @@ namespace IndustrialConveyor.Simulation.Track
             var node = edge.StartNode;
             if (node == null || node.InEdges.Count == 0)
                 return null;
+            if (node.Kind == TrackNodeKind.Transfer)
+                return node.TransferSource(edge);
             return node.InEdges[node.Kind == TrackNodeKind.Merge ? Mathf.Clamp(node.PriorityInIndex, 0, node.InEdges.Count - 1) : 0];
         }
 

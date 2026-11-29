@@ -85,6 +85,22 @@ namespace IndustrialConveyor.Simulation.Movement
         internal bool IsEmergencyStopped { get; set; }
         internal bool IsDriveFaulted { get; set; }
 
+        /// <summary>Gets whether the trolley stands on a lift platform that is carrying it to another level.</summary>
+        internal bool IsCarried { get; set; }
+
+        /// <summary>Gets the height of the trolley above its track edge while a lift carries it, in meters.</summary>
+        public float VerticalOffsetMeters
+        {
+            get => verticalOffsetMeters;
+            internal set
+            {
+                verticalOffsetMeters = value;
+                Suspension.VerticalOffsetMeters = value;
+            }
+        }
+
+        private float verticalOffsetMeters;
+
         /// <summary>Gets the edges travelled before <see cref="Edge"/>, most recent first, used to place the rear wheel.</summary>
         internal List<TrackEdge> Trail { get; } = new List<TrackEdge>();
 
@@ -101,6 +117,8 @@ namespace IndustrialConveyor.Simulation.Movement
             Edge = edge;
             SimulationPositionMeters = meters;
             Trail.Clear();
+            IsCarried = false;
+            VerticalOffsetMeters = 0f;
         }
     }
 }
