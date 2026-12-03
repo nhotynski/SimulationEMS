@@ -24,6 +24,31 @@ namespace IndustrialConveyor.Simulation.Movement
             return Mathf.MoveTowards(current, target, rate * deltaTimeSeconds);
         }
 
+        /// <summary>
+        /// Moves a signed speed (negative = reversing) toward a signed target. Speeding up in the current direction uses the
+        /// acceleration; slowing down, stopping and reversing (through standstill) use the deceleration.
+        /// </summary>
+        public static float AdvanceSignedSpeed(float currentSpeedMetersPerSecond, float targetSpeedMetersPerSecond,
+            float maximumSpeedMetersPerSecond, float accelerationMetersPerSecondSquared,
+            float decelerationMetersPerSecondSquared, float deltaTimeSeconds)
+        {
+            RequireFinite(currentSpeedMetersPerSecond, nameof(currentSpeedMetersPerSecond));
+            RequireFinite(targetSpeedMetersPerSecond, nameof(targetSpeedMetersPerSecond));
+            RequireFinitePositive(maximumSpeedMetersPerSecond, nameof(maximumSpeedMetersPerSecond));
+            RequireFinitePositive(accelerationMetersPerSecondSquared, nameof(accelerationMetersPerSecondSquared));
+            RequireFinitePositive(decelerationMetersPerSecondSquared, nameof(decelerationMetersPerSecondSquared));
+            RequireFinitePositive(deltaTimeSeconds, nameof(deltaTimeSeconds));
+
+            var current = Mathf.Clamp(currentSpeedMetersPerSecond, -maximumSpeedMetersPerSecond, maximumSpeedMetersPerSecond);
+            var target = Mathf.Clamp(targetSpeedMetersPerSecond, -maximumSpeedMetersPerSecond, maximumSpeedMetersPerSecond);
+            float rate;
+            if (current * target > 0f)
+                rate = Mathf.Abs(target) >= Mathf.Abs(current) ? accelerationMetersPerSecondSquared : decelerationMetersPerSecondSquared;
+            else
+                rate = current == 0f ? accelerationMetersPerSecondSquared : decelerationMetersPerSecondSquared;
+            return Mathf.MoveTowards(current, target, rate * deltaTimeSeconds);
+        }
+
         /// <summary>Calculates the greatest follower speed that can stop behind a leader with the available clearance.</summary>
         public static float CalculateMaximumSafeSpeed(float leaderSpeedMetersPerSecond,
             float followerDecelerationMetersPerSecondSquared, float availableClearanceMeters)
@@ -51,6 +76,12 @@ namespace IndustrialConveyor.Simulation.Movement
 
             var centerDistance = Mathf.Repeat(leaderPositionMeters - followerPositionMeters, trackLengthMeters);
             return centerDistance - (followerLengthMeters + leaderLengthMeters) * 0.5f - minimumGapMeters;
+        }
+
+        private static void RequireFinite(float value, string parameterName)
+        {
+            if (float.IsNaN(value) || float.IsInfinity(value))
+                throw new ArgumentOutOfRangeException(parameterName, "Value must be finite.");
         }
 
         private static void RequireFiniteNonNegative(float value, string parameterName)

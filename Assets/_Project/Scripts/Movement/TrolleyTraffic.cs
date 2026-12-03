@@ -37,6 +37,8 @@ namespace IndustrialConveyor.Simulation.Movement
         private float[] advances = new float[0];
         private float[] leaderDistances = new float[0];
         private int[] leaderIndices = new int[0];
+        private float[] followerDistances = new float[0];
+        private int[] followerIndices = new int[0];
         private TrolleyData[] nearestBuffer = new TrolleyData[4];
         private float[] distanceBuffer = new float[4];
 
@@ -93,33 +95,67 @@ namespace IndustrialConveyor.Simulation.Movement
                     : trolley.TargetSpeedMetersPerSecond;
                 var deceleration = trolley.DecelerationMetersPerSecondSquared;
                 var halfLength = trolley.TrolleyType.BodyLengthMeters * 0.5f;
+                var actualSpeed = trolley.ActualSpeedMetersPerSecond;
+                var bodyLength = trolley.TrolleyType.BodyLengthMeters;
 
-                FindAhead(trolley, true, out var leader, out var leaderDistance, out var obstacleDistance);
-                leaderIndices[i] = leader != null ? leader.StepIndex : -1;
-                leaderDistances[i] = leaderDistance;
-                if (leader != null)
+                leaderIndices[i] = -1;
+                followerIndices[i] = -1;
+
+                // Ahead is checked while the trolley drives (or is commanded) forward, behind while it reverses.
+                if (targetSpeed >= 0f || actualSpeed > 0f)
                 {
-                    var clearance = leaderDistance - (trolley.TrolleyType.BodyLengthMeters + leader.TrolleyType.BodyLengthMeters) * 0.5f -
-                                    MinimumGapMeters;
-                    targetSpeed = Mathf.Min(targetSpeed, TrolleyDriveModel.CalculateMaximumSafeSpeed(
-                        leader.ActualSpeedMetersPerSecond, deceleration, Mathf.Max(0f, clearance)));
+                    FindAhead(trolley, true, out var leader, out var leaderDistance, out var obstacleDistance);
+                    leaderIndices[i] = leader != null ? leader.StepIndex : -1;
+                    leaderDistances[i] = leaderDistance;
+                    if (targetSpeed >= 0f)
+                    {
+                        if (leader != null)
+                        {
+                            var clearance = leaderDistance - (bodyLength + leader.TrolleyType.BodyLengthMeters) * 0.5f - MinimumGapMeters;
+                            targetSpeed = Mathf.Min(targetSpeed, TrolleyDriveModel.CalculateMaximumSafeSpeed(
+                                Mathf.Max(0f, leader.ActualSpeedMetersPerSecond), deceleration, Mathf.Max(0f, clearance)));
+                        }
+                        if (!float.IsPositiveInfinity(obstacleDistance))
+                        {
+                            var clearance = obstacleDistance - halfLength - MinimumGapMeters;
+                            targetSpeed = Mathf.Min(targetSpeed, TrolleyDriveModel.CalculateMaximumSafeSpeed(
+                                0f, deceleration, Mathf.Max(0f, clearance)));
+                        }
+                    }
                 }
-                if (!float.IsPositiveInfinity(obstacleDistance))
+                if (targetSpeed < 0f || actualSpeed < 0f)
                 {
-                    var clearance = obstacleDistance - halfLength - MinimumGapMeters;
-                    targetSpeed = Mathf.Min(targetSpeed, TrolleyDriveModel.CalculateMaximumSafeSpeed(
-                        0f, deceleration, Mathf.Max(0f, clearance)));
+                    FindBehind(trolley, out var behind, out var behindDistance, out var endDistance);
+                    followerIndices[i] = behind != null ? behind.StepIndex : -1;
+                    followerDistances[i] = behindDistance;
+                    if (targetSpeed < 0f)
+                    {
+                        if (behind != null)
+                        {
+                            var clearance = behindDistance - (bodyLength + behind.TrolleyType.BodyLengthMeters) * 0.5f - MinimumGapMeters;
+                            targetSpeed = Mathf.Max(targetSpeed, -TrolleyDriveModel.CalculateMaximumSafeSpeed(
+                                Mathf.Max(0f, -behind.ActualSpeedMetersPerSecond), deceleration, Mathf.Max(0f, clearance)));
+                        }
+                        if (!float.IsPositiveInfinity(endDistance))
+                        {
+                            var clearance = endDistance - halfLength - MinimumGapMeters;
+                            targetSpeed = Mathf.Max(targetSpeed, -TrolleyDriveModel.CalculateMaximumSafeSpeed(
+                                0f, deceleration, Mathf.Max(0f, clearance)));
+                        }
+                    }
                 }
 
-                var nextSpeed = TrolleyDriveModel.AdvanceSpeed(
-                    trolley.ActualSpeedMetersPerSecond,
+                var nextSpeed = TrolleyDriveModel.AdvanceSignedSpeed(
+                    actualSpeed,
                     targetSpeed,
                     trolley.TrolleyType.MaximumSpeedMetersPerSecond,
-                    trolley.AccelerationMetersPerSecondSquared,
-                    deceleration,
+                    trolley.AccelerationOverrideMetersPerSecondSquared > 0f
+                        ? trolley.AccelerationOverrideMetersPerSecondSquared
+                        : trolley.AccelerationMetersPerSecondSquared,
+                    Mathf.Max(deceleration, trolley.BrakingBoostMetersPerSecondSquared),
                     deltaTimeSeconds);
                 nextSpeeds[i] = nextSpeed;
-                advances[i] = (trolley.ActualSpeedMetersPerSecond + nextSpeed) * 0.5f * deltaTimeSeconds;
+                advances[i] = (actualSpeed + nextSpeed) * 0.5f * deltaTimeSeconds;
                 if (trolley.IsCarried)
                 {
                     nextSpeeds[i] = 0f;
@@ -132,6 +168,13 @@ namespace IndustrialConveyor.Simulation.Movement
             for (var i = 0; i < count; i++)
             {
                 var trolley = trolleys[i];
+                if (advances[i] < 0f)
+                {
+                    MoveBack(trolley, -advances[i]);
+                    trolley.ActualSpeedMetersPerSecond = nextSpeeds[i];
+                    continue;
+                }
+
                 var edge = trolley.Edge;
                 var position = trolley.SimulationPositionMeters;
                 crossed.Clear();
@@ -146,6 +189,43 @@ namespace IndustrialConveyor.Simulation.Movement
                         state.Passed++;
                 }
             }
+        }
+
+        /// <summary>
+        /// Moves a trolley backwards along the way it came (its trail, then the edge normally preceding). Stops at a free start.
+        /// </summary>
+        private void MoveBack(TrolleyData trolley, float distanceMeters)
+        {
+            var edge = trolley.Edge;
+            if (edge.IsRing)
+            {
+                trolley.SimulationPositionMeters = Mathf.Repeat(trolley.SimulationPositionMeters - distanceMeters, edge.LengthMeters);
+                return;
+            }
+
+            var position = trolley.SimulationPositionMeters - distanceMeters;
+            var guard = 0;
+            while (position < 0f && guard++ < 256)
+            {
+                var previous = trolley.Trail.Count > 0 ? trolley.Trail[0] : network.PreviousEdge(edge);
+                if (previous == null)
+                {
+                    position = 0f;
+                    break;
+                }
+                if (trolley.Trail.Count > 0)
+                    trolley.Trail.RemoveAt(0);
+                edge = previous;
+                if (edge.IsRing)
+                {
+                    position = Mathf.Repeat(position + edge.LengthMeters, edge.LengthMeters);
+                    break;
+                }
+                position += edge.LengthMeters;
+            }
+
+            trolley.Edge = edge;
+            trolley.SimulationPositionMeters = Mathf.Clamp(position, 0f, edge.LengthMeters);
         }
 
         /// <summary>Checks that no two trolleys overlap along their routes; returns a description of the first overlap.</summary>
@@ -233,6 +313,8 @@ namespace IndustrialConveyor.Simulation.Movement
             advances = new float[count];
             leaderDistances = new float[count];
             leaderIndices = new int[count];
+            followerDistances = new float[count];
+            followerIndices = new int[count];
         }
 
         private void RebuildLists(IReadOnlyList<TrolleyData> trolleys)
@@ -306,7 +388,7 @@ namespace IndustrialConveyor.Simulation.Movement
 
         private static float SwitchReach(TrolleyData trolley)
         {
-            return Extent(trolley) + trolley.ActualSpeedMetersPerSecond * TrackNode.SwitchMoveSeconds;
+            return Extent(trolley) + Mathf.Abs(trolley.ActualSpeedMetersPerSecond) * TrackNode.SwitchMoveSeconds;
         }
 
         /// <summary>
@@ -360,7 +442,7 @@ namespace IndustrialConveyor.Simulation.Movement
                     if (carry)
                     {
                         // Trolleys queued in front of the lift stand still; only one still moving can reach the platform.
-                        if (trolley.ActualSpeedMetersPerSecond > 0.05f && remaining <= Extent(trolley) + StoppingDistance(trolley))
+                        if (Mathf.Abs(trolley.ActualSpeedMetersPerSecond) > 0.05f && remaining <= Extent(trolley) + StoppingDistance(trolley))
                             occupied = true;
                     }
                     else if (remaining <= Extent(trolley))
@@ -403,7 +485,7 @@ namespace IndustrialConveyor.Simulation.Movement
             // Rear and center are on the platform; a stopped trolley may overhang its far end by a few centimeters.
             var half = trolley.TrolleyType.BodyLengthMeters * 0.5f;
             var position = trolley.SimulationPositionMeters;
-            return trolley.ActualSpeedMetersPerSecond < 0.05f && position - half >= -0.05f && position <= node.ZoneMeters;
+            return Mathf.Abs(trolley.ActualSpeedMetersPerSecond) < 0.05f && position - half >= -0.05f && position <= node.ZoneMeters;
         }
 
         private void UpdateMergeTokens()
@@ -583,7 +665,7 @@ namespace IndustrialConveyor.Simulation.Movement
 
         private static bool IsIdle(TrolleyData nearest, float centerDistance, float zone)
         {
-            return nearest.ActualSpeedMetersPerSecond < 0.05f &&
+            return Mathf.Abs(nearest.ActualSpeedMetersPerSecond) < 0.05f &&
                    centerDistance - nearest.TrolleyType.BodyLengthMeters * 0.5f >= zone - 0.05f;
         }
 
@@ -619,7 +701,7 @@ namespace IndustrialConveyor.Simulation.Movement
                         continue;
                     leader = other;
                     leaderDistance = accumulated + other.SimulationPositionMeters;
-                    if (!float.IsNaN(boxDistance) && other.ActualSpeedMetersPerSecond < 0.05f)
+                    if (!float.IsNaN(boxDistance) && Mathf.Abs(other.ActualSpeedMetersPerSecond) < 0.05f)
                     {
                         var freeBeyondNode = leaderDistance - boxDistance - other.TrolleyType.BodyLengthMeters * 0.5f;
                         if (freeBeyondNode < follower.TrolleyType.BodyLengthMeters + MinimumGapMeters)
@@ -683,19 +765,87 @@ namespace IndustrialConveyor.Simulation.Movement
             {
                 for (var i = 0; i < count; i++)
                 {
-                    var leaderIndex = leaderIndices[i];
-                    if (leaderIndex < 0)
-                        continue;
                     var follower = trolleys[i];
-                    var leader = trolleys[leaderIndex];
-                    var required = (follower.TrolleyType.BodyLengthMeters + leader.TrolleyType.BodyLengthMeters) * 0.5f + MinimumGapMeters;
-                    var after = leaderDistances[i] + advances[leaderIndex] - advances[i];
-                    if (after + 0.0001f >= required)
-                        continue;
 
-                    advances[i] = Mathf.Max(0f, advances[i] - (required - after));
-                    nextSpeeds[i] = Mathf.Min(nextSpeeds[i], nextSpeeds[leaderIndex]);
+                    // Driving forward: keep the distance to the trolley ahead.
+                    var leaderIndex = leaderIndices[i];
+                    if (leaderIndex >= 0 && advances[i] >= 0f)
+                    {
+                        var leader = trolleys[leaderIndex];
+                        var required = (follower.TrolleyType.BodyLengthMeters + leader.TrolleyType.BodyLengthMeters) * 0.5f + MinimumGapMeters;
+                        var after = leaderDistances[i] + advances[leaderIndex] - advances[i];
+                        if (after + 0.0001f < required)
+                        {
+                            advances[i] = Mathf.Max(0f, advances[i] - (required - after));
+                            nextSpeeds[i] = Mathf.Min(nextSpeeds[i], Mathf.Max(0f, nextSpeeds[leaderIndex]));
+                        }
+                    }
+
+                    // Reversing: keep the distance to the trolley behind.
+                    var behindIndex = followerIndices[i];
+                    if (behindIndex >= 0 && advances[i] < 0f)
+                    {
+                        var behind = trolleys[behindIndex];
+                        var required = (follower.TrolleyType.BodyLengthMeters + behind.TrolleyType.BodyLengthMeters) * 0.5f + MinimumGapMeters;
+                        var after = followerDistances[i] + advances[i] - advances[behindIndex];
+                        if (after + 0.0001f < required)
+                        {
+                            advances[i] = Mathf.Min(0f, advances[i] + (required - after));
+                            nextSpeeds[i] = Mathf.Max(nextSpeeds[i], Mathf.Min(0f, nextSpeeds[behindIndex]));
+                        }
+                    }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Walks backwards from a trolley (its trail, then the edges that normally precede) and reports the nearest trolley
+        /// behind it (center distance) and the start of the track, as a center distance. Merges are not stop lines when reversing.
+        /// </summary>
+        private void FindBehind(TrolleyData trolley, out TrolleyData behind, out float behindDistance, out float endDistance)
+        {
+            behind = null;
+            behindDistance = float.PositiveInfinity;
+            endDistance = float.PositiveInfinity;
+
+            var edge = trolley.Edge;
+            var position = trolley.SimulationPositionMeters;
+            var toEnd = 0f;
+            var first = true;
+            var trail = trolley.Trail;
+            var trailIndex = 0;
+            var maximumSteps = network.Edges.Count * 4 + 4;
+            for (var step = 0; step < maximumSteps; step++)
+            {
+                var list = byEdge[edge.Index];
+                for (var i = list.Count - 1; i >= 0; i--)
+                {
+                    var other = list[i];
+                    if (other == trolley)
+                        continue;
+                    if (first && (other.SimulationPositionMeters > position ||
+                                  (other.SimulationPositionMeters == position && other.StepIndex > trolley.StepIndex)))
+                        continue;
+                    behind = other;
+                    behindDistance = first
+                        ? position - other.SimulationPositionMeters
+                        : toEnd + edge.LengthMeters - other.SimulationPositionMeters;
+                    return;
+                }
+
+                var toStart = first ? position : toEnd + edge.LengthMeters;
+                if (toStart > LeaderHorizonMeters)
+                    return;
+
+                var previous = trailIndex < trail.Count ? trail[trailIndex++] : network.PreviousEdge(edge);
+                if (previous == null)
+                {
+                    endDistance = toStart + MinimumGapMeters;
+                    return;
+                }
+                toEnd = toStart;
+                edge = previous;
+                first = false;
             }
         }
     }

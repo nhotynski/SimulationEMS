@@ -91,7 +91,7 @@ namespace IndustrialConveyor.Simulation.HMI
                 GUI.color = new Color(0f, 0f, 0f, 0.7f);
                 GUI.Box(rect, GUIContent.none);
                 GUI.color = trolley.DriveState == TrolleyDriveState.Faulted ? new Color(1f, 0.4f, 0.35f)
-                    : trolley.ActualSpeedMetersPerSecond < 0.01f ? new Color(1f, 0.78f, 0.3f)
+                    : Mathf.Abs(trolley.ActualSpeedMetersPerSecond) < 0.01f ? new Color(1f, 0.78f, 0.3f)
                     : Color.white;
                 GUI.Label(rect, trolley.TrolleyId, style);
             }

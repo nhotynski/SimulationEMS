@@ -744,6 +744,111 @@ namespace IndustrialConveyor.Simulation.Track
             return new TrackLocation(current, Mathf.Clamp(t, 0f, current.LengthMeters));
         }
 
+        /// <summary>
+        /// Measures the distance in meters from a location forward along the active route (current switch states) to a target
+        /// location, searching at most <paramref name="maximumMeters"/> ahead. A target less than <paramref name="toleranceMeters"/>
+        /// behind the location on the same edge counts as reached (distance 0). Returns false when the active route does not lead there.
+        /// </summary>
+        public bool TryGetDistanceAhead(TrackEdge edge, float meters, TrackLocation target, float maximumMeters,
+            float toleranceMeters, out float distance)
+        {
+            distance = 0f;
+            if (edge == target.Edge)
+            {
+                if (edge.IsRing)
+                {
+                    distance = Mathf.Repeat(target.Meters - meters, edge.LengthMeters);
+                    if (distance > edge.LengthMeters - toleranceMeters)
+                        distance = 0f;
+                    return true;
+                }
+                if (target.Meters >= meters)
+                {
+                    distance = target.Meters - meters;
+                    return true;
+                }
+                if (meters - target.Meters <= toleranceMeters)
+                    return true;
+            }
+            else if (edge.IsRing)
+            {
+                return false;
+            }
+
+            var current = edge;
+            var travelled = edge.LengthMeters - meters;
+            var guard = 0;
+            while (travelled <= maximumMeters && guard++ < 256)
+            {
+                var next = NextEdge(current);
+                if (next == null)
+                    return false;
+                if (next == target.Edge)
+                {
+                    distance = travelled + target.Meters;
+                    return true;
+                }
+                if (next.IsRing)
+                    return false;
+                travelled += next.LengthMeters;
+                current = next;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Measures the distance in meters from a location backwards (along the trolley's trail, then the edges that normally
+        /// precede) to a target location, searching at most <paramref name="maximumMeters"/> back. A target less than
+        /// <paramref name="toleranceMeters"/> ahead of the location on the same edge counts as reached (distance 0).
+        /// </summary>
+        public bool TryGetDistanceBehind(TrackEdge edge, float meters, IReadOnlyList<TrackEdge> trail, TrackLocation target,
+            float maximumMeters, float toleranceMeters, out float distance)
+        {
+            distance = 0f;
+            if (edge == target.Edge)
+            {
+                if (edge.IsRing)
+                {
+                    distance = Mathf.Repeat(meters - target.Meters, edge.LengthMeters);
+                    if (distance > edge.LengthMeters - toleranceMeters)
+                        distance = 0f;
+                    return true;
+                }
+                if (target.Meters <= meters)
+                {
+                    distance = meters - target.Meters;
+                    return true;
+                }
+                if (target.Meters - meters <= toleranceMeters)
+                    return true;
+            }
+            else if (edge.IsRing)
+            {
+                return false;
+            }
+
+            var current = edge;
+            var travelled = meters;
+            var trailIndex = 0;
+            var guard = 0;
+            while (travelled <= maximumMeters && guard++ < 256)
+            {
+                var previous = trail != null && trailIndex < trail.Count ? trail[trailIndex++] : PreviousEdge(current);
+                if (previous == null)
+                    return false;
+                if (previous == target.Edge)
+                {
+                    distance = travelled + previous.LengthMeters - target.Meters;
+                    return true;
+                }
+                if (previous.IsRing)
+                    return false;
+                travelled += previous.LengthMeters;
+                current = previous;
+            }
+            return false;
+        }
+
         /// <summary>Gets whether the track carries code strips. Without strips the distance along the track in mm is the barcode.</summary>
         public bool HasBarcodes
         {

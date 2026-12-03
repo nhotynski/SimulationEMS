@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using IndustrialConveyor.Simulation.Communication;
 using IndustrialConveyor.Simulation.Suspension;
 using IndustrialConveyor.Simulation.Track;
 using IndustrialConveyor.Simulation.TrolleyTypes;
@@ -57,10 +58,10 @@ namespace IndustrialConveyor.Simulation.Movement
         /// <summary>Gets the internal mathematical position of the trolley center in meters along <see cref="Edge"/>.</summary>
         public float SimulationPositionMeters { get; internal set; }
 
-        /// <summary>Gets the actual simulated speed in meters per second.</summary>
+        /// <summary>Gets the actual simulated speed in meters per second; negative while the trolley reverses.</summary>
         public float ActualSpeedMetersPerSecond { get; internal set; }
 
-        /// <summary>Gets the commanded speed in meters per second.</summary>
+        /// <summary>Gets the commanded speed in meters per second; negative commands reverse travel.</summary>
         public float TargetSpeedMetersPerSecond { get; internal set; }
 
         /// <summary>Gets the configured acceleration in meters per second squared.</summary>
@@ -78,7 +79,19 @@ namespace IndustrialConveyor.Simulation.Movement
         /// <summary>Gets an optional drive or simulation error.</summary>
         public string ErrorState { get; internal set; }
 
+        /// <summary>Gets the PLC interface process images of this trolley (display only, not used by the simulation yet).</summary>
+        public TrolleyInterfaceData Interface { get; } = new TrolleyInterfaceData();
+
         internal TrolleySuspension Suspension { get; }
+
+        /// <summary>
+        /// Gets a drive deceleration (m/s^2) that replaces the type's deceleration while it is higher, set by the interface control
+        /// for a commanded braking ramp. Spacing safety calculations keep using the type's deceleration.
+        /// </summary>
+        internal float BrakingBoostMetersPerSecondSquared { get; set; }
+
+        /// <summary>Gets an acceleration (m/s^2) that replaces the type's acceleration while it is above zero, set by the interface control from SetRamp.</summary>
+        internal float AccelerationOverrideMetersPerSecondSquared { get; set; }
         internal int StepIndex { get; set; }
         internal TrackEdge InitialEdge { get; set; }
         internal float InitialPositionMeters { get; set; }

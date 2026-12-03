@@ -1,0 +1,369 @@
+using System.Collections.Generic;
+using IndustrialConveyor.Simulation.Communication;
+using IndustrialConveyor.Simulation.Movement;
+using UnityEngine;
+
+namespace IndustrialConveyor.Simulation.HMI
+{
+    /// <summary>Read-only IMGUI window that shows the PLC interface process images (%I and %Q) of every trolley.</summary>
+    public sealed class TrolleyInterfaceWindow : MonoBehaviour
+    {
+        private const int WindowId = 638217;
+        private const float RowHeight = 20f;
+
+        private readonly List<Texture2D> styleTextures = new List<Texture2D>();
+        private readonly List<TrolleyData> sortedTrolleys = new List<TrolleyData>();
+
+        private TrolleySimulationManager simulationManager;
+        private bool expanded;
+        private bool showSpare;
+        private string selectedTrolleyId;
+        private Rect windowRect;
+        private Vector2 selectorScroll;
+        private Vector2 tagScroll;
+        private GUIStyle windowStyle;
+        private GUIStyle headingStyle;
+        private GUIStyle statusStyle;
+        private GUIStyle labelStyle;
+        private GUIStyle valueStyle;
+        private GUIStyle valueOnStyle;
+        private GUIStyle valueOffStyle;
+        private GUIStyle buttonStyle;
+        private GUIStyle selectedButtonStyle;
+        private GUIStyle fieldStyle;
+        private string editBufferOwner;
+        private string editBuffer;
+
+        private void Awake()
+        {
+            simulationManager = GetComponent<TrolleySimulationManager>();
+            if (simulationManager == null)
+            {
+                Debug.LogError($"{nameof(TrolleyInterfaceWindow)} requires {nameof(TrolleySimulationManager)} on the same GameObject.", this);
+                enabled = false;
+            }
+        }
+
+        private void OnDestroy()
+        {
+            foreach (var texture in styleTextures)
+            {
+                if (texture == null)
+                    continue;
+                if (Application.isPlaying)
+                    Destroy(texture);
+                else
+                    DestroyImmediate(texture);
+            }
+        }
+
+        private void OnGUI()
+        {
+            if (simulationManager == null)
+                return;
+            EnsureStyles();
+
+            var previousColor = GUI.color;
+            GUI.color = new Color(0.08f, 0.72f, 0.76f, 1f);
+            if (GUI.Button(new Rect(Screen.width - 792f, 12f, 186f, 36f),
+                    expanded ? "INTERFACE  [ - ]" : "INTERFACE  [ + ]", buttonStyle))
+                expanded = !expanded;
+            GUI.color = previousColor;
+
+            if (!expanded)
+                return;
+
+            if (windowRect.width <= 0f)
+            {
+                var width = Mathf.Min(1000f, Screen.width - 24f);
+                windowRect = new Rect(12f, 56f, width, Mathf.Min(700f, Screen.height - 64f));
+            }
+            windowRect = GUI.Window(WindowId, windowRect, DrawWindow, GUIContent.none, windowStyle);
+        }
+
+        private void DrawWindow(int id)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("TROLLEY PLC INTERFACE", headingStyle);
+            GUILayout.FlexibleSpace();
+            showSpare = GUILayout.Toggle(showSpare, "SHOW SPARE", GUILayout.Width(110f));
+            if (GUILayout.Button("COLLAPSE", buttonStyle, GUILayout.Width(82f), GUILayout.Height(28f)))
+                expanded = false;
+            GUILayout.EndHorizontal();
+            GUILayout.Label($"EMS1>Master is read only; Master>EMS1 can be edited  |  {TrolleyInterfaceLayout.ImageSizeBytes} B per direction, " +
+                            "Siemens big-endian", statusStyle);
+            GUILayout.Space(4f);
+
+            var trolleys = simulationManager.Trolleys;
+            if (trolleys.Count == 0)
+            {
+                GUILayout.Label("No trolleys.", labelStyle);
+                GUI.DragWindow(new Rect(0f, 0f, windowRect.width - 100f, 24f));
+                return;
+            }
+
+            var selected = DrawSelector(trolleys);
+            GUILayout.Space(4f);
+
+            var interfaceData = selected.Interface;
+            GUILayout.BeginHorizontal();
+            interfaceData.ControlEnabled = GUILayout.Toggle(interfaceData.ControlEnabled,
+                $"DRIVE {selected.TrolleyId} FROM INTERFACE", GUILayout.Width(250f));
+            GUILayout.Label(interfaceData.ControlStatus, interfaceData.ControlEnabled ? labelStyle : statusStyle);
+            GUILayout.EndHorizontal();
+            GUILayout.Label("Speeds in mm/s, positions and distances are barcode mm. DestPos = target, MaxSpeed = fast, MinSpeed = slow, " +
+                            "SlApprDist = distance before the target where slow driving starts, SetRamp = ms to accelerate to fast and " +
+                            "to brake from fast to slow; " +
+                            "no movement when DestPos is above LimSwSWFwd or below LimSwSWRev. The trolley drives backwards when " +
+                            "the target is closer behind it.", statusStyle);
+            GUILayout.Space(2f);
+
+            var columnWidth = (windowRect.width - 20f - 32f) * 0.5f;
+            tagScroll = GUILayout.BeginScrollView(tagScroll, GUILayout.ExpandHeight(true));
+            GUILayout.BeginHorizontal();
+            DrawBlock(TrolleyInterfaceLayout.EmsToMaster, selected.Interface.EmsToMaster, columnWidth, false);
+            GUILayout.Space(12f);
+            DrawBlock(TrolleyInterfaceLayout.MasterToEms, selected.Interface.MasterToEms, columnWidth, true);
+            GUILayout.EndHorizontal();
+            GUILayout.EndScrollView();
+
+            GUI.DragWindow(new Rect(0f, 0f, windowRect.width - 100f, 24f));
+        }
+
+        // Buttons wrap into rows, sorted by trolley number; the selection is kept by id so it survives trolleys being added or removed.
+        private TrolleyData DrawSelector(IReadOnlyList<TrolleyData> source)
+        {
+            var trolleys = GetSortedTrolleys(source);
+            TrolleyData selected = null;
+            for (var index = 0; index < trolleys.Count; index++)
+            {
+                if (trolleys[index].TrolleyId == selectedTrolleyId)
+                {
+                    selected = trolleys[index];
+                    break;
+                }
+            }
+            if (selected == null)
+            {
+                selected = trolleys[0];
+                selectedTrolleyId = selected.TrolleyId;
+            }
+
+            const float buttonWidth = 64f;
+            var perRow = Mathf.Max(1, Mathf.FloorToInt((windowRect.width - 52f) / (buttonWidth + 4f)));
+            var rowCount = (trolleys.Count + perRow - 1) / perRow;
+            var height = Mathf.Min(rowCount, 3) * 28f + 4f;
+            selectorScroll = GUILayout.BeginScrollView(selectorScroll, GUILayout.Height(height));
+            for (var start = 0; start < trolleys.Count; start += perRow)
+            {
+                GUILayout.BeginHorizontal();
+                for (var index = start; index < Mathf.Min(start + perRow, trolleys.Count); index++)
+                {
+                    var trolley = trolleys[index];
+                    var isSelected = trolley.TrolleyId == selectedTrolleyId;
+                    if (GUILayout.Button(trolley.TrolleyId, isSelected ? selectedButtonStyle : buttonStyle,
+                            GUILayout.Width(buttonWidth), GUILayout.Height(24f)))
+                    {
+                        selectedTrolleyId = trolley.TrolleyId;
+                        selected = trolley;
+                        editBufferOwner = null;
+                        GUI.FocusControl(null);
+                    }
+                }
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.EndScrollView();
+            return selected;
+        }
+
+        // The order is recomputed on the Layout event only, so Layout and Repaint see the same buttons.
+        private List<TrolleyData> GetSortedTrolleys(IReadOnlyList<TrolleyData> source)
+        {
+            if (Event.current.type == EventType.Layout || sortedTrolleys.Count != source.Count)
+            {
+                sortedTrolleys.Clear();
+                for (var index = 0; index < source.Count; index++)
+                    sortedTrolleys.Add(source[index]);
+                sortedTrolleys.Sort(CompareById);
+            }
+            return sortedTrolleys;
+        }
+
+        private static int CompareById(TrolleyData left, TrolleyData right)
+        {
+            var byNumber = ParseNumber(left.TrolleyId).CompareTo(ParseNumber(right.TrolleyId));
+            return byNumber != 0 ? byNumber : string.CompareOrdinal(left.TrolleyId, right.TrolleyId);
+        }
+
+        // "T-014" -> 14
+        private static int ParseNumber(string trolleyId)
+        {
+            var number = 0;
+            foreach (var character in trolleyId)
+            {
+                if (character >= '0' && character <= '9')
+                    number = number * 10 + (character - '0');
+            }
+            return number;
+        }
+
+        private void DrawBlock(InterfaceBlock block, byte[] image, float width, bool editable)
+        {
+            GUILayout.BeginVertical(GUILayout.Width(width));
+            GUILayout.Label(block.Title, headingStyle);
+            GUILayout.Label($"{block.UdtName}  |  %{block.Area}0.0 - %{block.Area}B{TrolleyInterfaceLayout.ImageSizeBytes - 1}",
+                statusStyle);
+
+            var valueWidth = Mathf.Max(90f, width - 190f - 56f - 72f - 8f);
+            foreach (var tag in block.Tags)
+            {
+                if (tag.IsSpare && !showSpare)
+                    continue;
+
+                GUILayout.BeginHorizontal(GUILayout.Height(RowHeight));
+                GUILayout.Label(tag.Name, labelStyle, GUILayout.Width(190f));
+                GUILayout.Label(tag.TypeName, statusStyle, GUILayout.Width(56f));
+                GUILayout.Label(tag.GetAddress(block.Area), statusStyle, GUILayout.Width(72f));
+                if (editable && tag.Type != InterfaceTagType.Bytes)
+                    DrawEditor(tag, image, valueWidth);
+                else
+                    GUILayout.Label(tag.FormatValue(image), GetValueStyle(tag, image), GUILayout.Width(valueWidth));
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.EndVertical();
+        }
+
+        // Bits toggle on click; numbers are typed. While a field has focus the typed text is kept as typed and every valid
+        // value is written straight away.
+        private void DrawEditor(InterfaceTag tag, byte[] image, float width)
+        {
+            if (tag.Type == InterfaceTagType.Bool)
+            {
+                var isOn = tag.ReadBool(image);
+                if (GUILayout.Button(isOn ? "1" : "0", buttonStyle, GUILayout.Width(44f), GUILayout.Height(RowHeight - 2f)))
+                    tag.WriteBool(image, !isOn);
+                return;
+            }
+
+            var controlName = "InterfaceTag_" + tag.Name;
+            GUI.SetNextControlName(controlName);
+            var focused = GUI.GetNameOfFocusedControl() == controlName;
+            if (!focused && editBufferOwner == controlName)
+                editBufferOwner = null;
+            var shown = focused && editBufferOwner == controlName ? editBuffer : tag.FormatValue(image);
+            var edited = GUILayout.TextField(shown, fieldStyle, GUILayout.Width(width));
+            if (edited == shown)
+                return;
+
+            editBufferOwner = controlName;
+            editBuffer = edited;
+            tag.TryWriteText(image, edited);
+        }
+
+        private GUIStyle GetValueStyle(InterfaceTag tag, byte[] image)
+        {
+            if (tag.Type != InterfaceTagType.Bool)
+                return valueStyle;
+            return tag.ReadBool(image) ? valueOnStyle : valueOffStyle;
+        }
+
+        private void EnsureStyles()
+        {
+            // After a script reload in Play Mode older styles can survive while newly added ones are null.
+            if (windowStyle != null && headingStyle != null && statusStyle != null && labelStyle != null &&
+                valueStyle != null && valueOnStyle != null && valueOffStyle != null && buttonStyle != null &&
+                selectedButtonStyle != null && fieldStyle != null)
+                return;
+
+            windowStyle = new GUIStyle(GUI.skin.window)
+            {
+                padding = new RectOffset(10, 10, 10, 10)
+            };
+            SetBackgrounds(windowStyle, CreateSolidTexture(new Color(0.035f, 0.055f, 0.065f, 1f)));
+            headingStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 15,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleLeft
+            };
+            headingStyle.normal.textColor = new Color(0.36f, 0.9f, 0.9f);
+            statusStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 10,
+                alignment = TextAnchor.MiddleLeft
+            };
+            statusStyle.normal.textColor = new Color(0.57f, 0.75f, 0.77f);
+            labelStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 12,
+                alignment = TextAnchor.MiddleLeft
+            };
+            labelStyle.normal.textColor = Color.white;
+            valueStyle = new GUIStyle(labelStyle)
+            {
+                alignment = TextAnchor.MiddleRight
+            };
+            valueOnStyle = new GUIStyle(valueStyle)
+            {
+                fontStyle = FontStyle.Bold
+            };
+            valueOnStyle.normal.textColor = new Color(0.45f, 0.95f, 0.55f);
+            valueOffStyle = new GUIStyle(valueStyle);
+            valueOffStyle.normal.textColor = new Color(0.5f, 0.58f, 0.6f);
+            buttonStyle = new GUIStyle(GUI.skin.button)
+            {
+                fontSize = 11,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter
+            };
+            SetBackgrounds(buttonStyle,
+                CreateSolidTexture(new Color(0.08f, 0.28f, 0.3f, 1f)),
+                CreateSolidTexture(new Color(0.1f, 0.42f, 0.44f, 1f)),
+                CreateSolidTexture(new Color(0.05f, 0.56f, 0.58f, 1f)));
+            buttonStyle.normal.textColor = Color.white;
+            buttonStyle.hover.textColor = Color.white;
+            buttonStyle.active.textColor = Color.white;
+            selectedButtonStyle = new GUIStyle(buttonStyle);
+            SetBackgrounds(selectedButtonStyle, CreateSolidTexture(new Color(0.05f, 0.56f, 0.58f, 1f)));
+            selectedButtonStyle.normal.textColor = Color.white;
+            selectedButtonStyle.hover.textColor = Color.white;
+            selectedButtonStyle.active.textColor = Color.white;
+            fieldStyle = new GUIStyle(GUI.skin.textField)
+            {
+                fontSize = 12,
+                alignment = TextAnchor.MiddleRight
+            };
+            SetBackgrounds(fieldStyle, CreateSolidTexture(new Color(0.025f, 0.035f, 0.04f, 1f)));
+            fieldStyle.normal.textColor = Color.white;
+            fieldStyle.focused.textColor = Color.white;
+        }
+
+        private Texture2D CreateSolidTexture(Color color)
+        {
+            var texture = new Texture2D(1, 1, TextureFormat.RGBA32, false)
+            {
+                hideFlags = HideFlags.HideAndDontSave,
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp
+            };
+            texture.SetPixel(0, 0, color);
+            texture.Apply();
+            styleTextures.Add(texture);
+            return texture;
+        }
+
+        private static void SetBackgrounds(GUIStyle style, Texture2D normal, Texture2D hover = null, Texture2D active = null)
+        {
+            hover = hover != null ? hover : normal;
+            active = active != null ? active : hover;
+            style.normal.background = normal;
+            style.hover.background = hover;
+            style.active.background = active;
+            style.focused.background = hover;
+            style.onNormal.background = normal;
+            style.onHover.background = hover;
+            style.onActive.background = active;
+            style.onFocused.background = hover;
+        }
+    }
+}

@@ -446,6 +446,8 @@ namespace IndustrialConveyor.Simulation.Movement
                 return;
 
             traffic.MinimumGapMeters = minimumGapMeters;
+            foreach (var trolley in trolleys)
+                TrolleyInterfaceController.Apply(trolley, network);
             traffic.Step(trolleys, deltaTimeSeconds, globalEmergencyStop);
             foreach (var trolley in trolleys)
                 UpdateState(trolley);
@@ -454,18 +456,17 @@ namespace IndustrialConveyor.Simulation.Movement
             SimulationTimeSeconds += deltaTimeSeconds;
         }
 
-        /// <summary>Sets a trolley's requested speed, bounded by its configured maximum.</summary>
+        /// <summary>Sets a trolley's requested speed (negative = reverse), bounded by its configured maximum.</summary>
         public void SetTargetSpeed(string trolleyId, float targetSpeedMetersPerSecond)
         {
-            if (float.IsNaN(targetSpeedMetersPerSecond) || float.IsInfinity(targetSpeedMetersPerSecond) ||
-                targetSpeedMetersPerSecond < 0f)
+            if (float.IsNaN(targetSpeedMetersPerSecond) || float.IsInfinity(targetSpeedMetersPerSecond))
                 throw new ArgumentOutOfRangeException(nameof(targetSpeedMetersPerSecond));
 
             var trolley = RequireTrolley(trolleyId);
             if (trolley.IsDriveFaulted || trolley.IsEmergencyStopped)
                 return;
-            trolley.TargetSpeedMetersPerSecond = Mathf.Min(targetSpeedMetersPerSecond,
-                trolley.TrolleyType.MaximumSpeedMetersPerSecond);
+            var maximum = trolley.TrolleyType.MaximumSpeedMetersPerSecond;
+            trolley.TargetSpeedMetersPerSecond = Mathf.Clamp(targetSpeedMetersPerSecond, -maximum, maximum);
         }
 
         /// <summary>Commands an individual trolley to its configured maximum speed.</summary>
@@ -590,18 +591,18 @@ namespace IndustrialConveyor.Simulation.Movement
             }
             else if (globalEmergencyStop || trolley.IsEmergencyStopped)
             {
-                trolley.OperatingState = trolley.ActualSpeedMetersPerSecond > 0.001f
+                trolley.OperatingState = Mathf.Abs(trolley.ActualSpeedMetersPerSecond) > 0.001f
                     ? TrolleyOperatingState.EmergencyStopping
                     : TrolleyOperatingState.Stopped;
                 trolley.DriveState = TrolleyDriveState.EmergencyStopped;
             }
-            else if (trolley.ActualSpeedMetersPerSecond > 0.001f &&
-                     trolley.TargetSpeedMetersPerSecond < trolley.ActualSpeedMetersPerSecond - 0.001f)
+            else if (Mathf.Abs(trolley.ActualSpeedMetersPerSecond) > 0.001f &&
+                     Mathf.Abs(trolley.TargetSpeedMetersPerSecond) < Mathf.Abs(trolley.ActualSpeedMetersPerSecond) - 0.001f)
             {
                 trolley.OperatingState = TrolleyOperatingState.Braking;
                 trolley.DriveState = TrolleyDriveState.Running;
             }
-            else if (trolley.ActualSpeedMetersPerSecond > 0.001f)
+            else if (Mathf.Abs(trolley.ActualSpeedMetersPerSecond) > 0.001f)
             {
                 trolley.OperatingState = TrolleyOperatingState.Moving;
                 trolley.DriveState = TrolleyDriveState.Running;

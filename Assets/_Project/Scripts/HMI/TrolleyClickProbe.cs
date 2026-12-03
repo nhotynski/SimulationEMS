@@ -87,6 +87,10 @@ namespace IndustrialConveyor.Simulation.HMI
                 gameObject.AddComponent<TrackSwitchIndicators>();
             if (GetComponent<TrackPicker>() == null)
                 gameObject.AddComponent<TrackPicker>();
+            if (GetComponent<TrolleyInterfaceWindow>() == null)
+                gameObject.AddComponent<TrolleyInterfaceWindow>();
+            if (GetComponent<TrolleyInterfaceStatus>() == null)
+                gameObject.AddComponent<TrolleyInterfaceStatus>();
             if (udpSender == null)
                 udpSender = gameObject.AddComponent<UdpPositionSender>();
             udpSettings = UdpSettings.Load();
@@ -609,7 +613,7 @@ namespace IndustrialConveyor.Simulation.HMI
                 !float.TryParse(input, NumberStyles.Float, CultureInfo.InvariantCulture, out speedMillimetersPerSecond))
                 return;
 
-            simulationManager.SetTargetSpeed(trolley.TrolleyId, Mathf.Max(0f, speedMillimetersPerSecond) * 0.001f);
+            simulationManager.SetTargetSpeed(trolley.TrolleyId, speedMillimetersPerSecond * 0.001f);
             targetInputs[trolley.TrolleyId] =
                 (trolley.TargetSpeedMetersPerSecond * 1000f).ToString("F0", CultureInfo.InvariantCulture);
         }
