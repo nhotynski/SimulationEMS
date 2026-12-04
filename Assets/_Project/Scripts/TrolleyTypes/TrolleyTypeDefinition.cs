@@ -103,6 +103,43 @@ namespace IndustrialConveyor.Simulation.TrolleyTypes
         /// <summary>Gets optional project-specific values for future extensions.</summary>
         public IReadOnlyList<TrolleyCustomParameter> CustomParameters => customParameters;
 
+        /// <summary>Gets the shortest body length that can be created at runtime, in meters.</summary>
+        public const float MinimumRuntimeLengthMeters = 0.5f;
+
+        /// <summary>Gets the longest body length that can be created at runtime, in meters (the UDP type code is in decimeters, 255 at most).</summary>
+        public const float MaximumRuntimeLengthMeters = 25f;
+
+        /// <summary>
+        /// Creates a runtime-only copy of <paramref name="template"/> with another body length. The wheelbase (0.9 x length - 0.3 m),
+        /// the barcode reader position (proportional to the length), the weight and the body width are derived from the length;
+        /// the speed, the ramps, the suspension height and the prefabs come from the template and the color depends on the length.
+        /// </summary>
+        public static TrolleyTypeDefinition CreateWithLength(TrolleyTypeDefinition template, float bodyLengthMeters)
+        {
+            if (template == null)
+                throw new ArgumentNullException(nameof(template));
+            if (float.IsNaN(bodyLengthMeters) || bodyLengthMeters < MinimumRuntimeLengthMeters ||
+                bodyLengthMeters > MaximumRuntimeLengthMeters)
+                throw new ArgumentOutOfRangeException(nameof(bodyLengthMeters),
+                    $"The trolley length must be between {Mathf.RoundToInt(MinimumRuntimeLengthMeters * 1000f)} and " +
+                    $"{Mathf.RoundToInt(MaximumRuntimeLengthMeters * 1000f)} mm.");
+
+            var copy = Instantiate(template);
+            copy.hideFlags = HideFlags.HideAndDontSave;
+            var millimeters = Mathf.RoundToInt(bodyLengthMeters * 1000f);
+            copy.name = $"Trolley {millimeters} mm";
+            copy.typeId = $"TROLLEY-{millimeters}MM";
+            copy.displayName = $"{millimeters} mm";
+            copy.bodyLengthMeters = bodyLengthMeters;
+            copy.wheelbaseMeters = Mathf.Max(0.1f, 0.9f * bodyLengthMeters - 0.3f);
+            var reader = template.barcodeReaderMountingPositionMeters;
+            copy.barcodeReaderMountingPositionMeters = new Vector3(reader.x, reader.y, bodyLengthMeters * (0.8f / 3f));
+            copy.weightKilograms = Mathf.Max(50f, 250f + 57.5f * (bodyLengthMeters - 3f));
+            copy.bodyWidthMeters = Mathf.Clamp(0.8f + 0.05f * (bodyLengthMeters - 3f), 0.4f, 1.5f);
+            copy.bodyColor = Color.HSVToRGB(Mathf.Repeat(millimeters * 0.00137f, 1f), 0.55f, 0.62f);
+            return copy;
+        }
+
         /// <summary>Checks that dimensions, identifiers, and required visual prefabs are configured.</summary>
         public bool TryValidate(out string error)
         {

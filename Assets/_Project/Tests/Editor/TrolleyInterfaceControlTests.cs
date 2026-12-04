@@ -1,4 +1,5 @@
 using IndustrialConveyor.Simulation.Communication;
+using IndustrialConveyor.Simulation.Logic;
 using IndustrialConveyor.Simulation.Movement;
 using IndustrialConveyor.Simulation.Suspension;
 using IndustrialConveyor.Simulation.Track;
@@ -29,88 +30,108 @@ namespace IndustrialConveyor.Tests
         }
 
         [Test]
-        public void CalculateTargetSpeed_IsFastFarAwaySlowNearAndZeroOnTheTarget()
-        {
-            Assert.AreEqual(1.5f, Calculate(50f, 1.5f, 0.2f, 0f, 0f), 1e-4f);
-            Assert.AreEqual(0.2f, Calculate(0.06f, 1.5f, 0.2f, 0f, 0f), 0.05f);
-            Assert.AreEqual(0f, Calculate(0.005f, 1.5f, 0.2f, 0f, 0f));
-            Assert.AreEqual(0f, Calculate(50f, 0f, 0.2f, 0f, 0f));
-            Assert.AreEqual(3f, Calculate(500f, 9f, 0.2f, 0f, 0f), 1e-4f);
-            Assert.AreEqual(1.5f, Calculate(500f, 1.5f, 9f, 0f, 0f), 1e-4f);
-        }
-
-        [Test]
-        public void CalculateTargetSpeed_IsSlowWithinTheSlowApproachDistanceAndBrakesOverTheRampBeforeIt()
-        {
-            // Fast 1.5, slow 0.3, ramp 1.5 s: braking at 0.8 m/s^2 covers 1.35 m, so it starts 4.35 m before the target.
-            Assert.AreEqual(1.5f, Calculate(4.4f, 1.5f, 0.3f, 3f, 1.5f), 0.02f);
-            Assert.AreEqual(0.3f, Calculate(3f, 1.5f, 0.3f, 3f, 1.5f), 1e-4f);
-            Assert.AreEqual(0.3f, Calculate(1f, 1.5f, 0.3f, 3f, 1.5f), 1e-4f);
-            var halfway = Calculate(3.675f, 1.5f, 0.3f, 3f, 1.5f, out var rampDeceleration);
-            Assert.Greater(halfway, 0.3f);
-            Assert.Less(halfway, 1.5f);
-            Assert.AreEqual(0.8f, rampDeceleration, 1e-4f);
-        }
-
-        [Test]
-        public void Trolley_DrivesToTheDestinationBarcodeAndStopsThereWithinTheSpeedLimits()
+        public void Trolley_DrivesFastThenSlowWithNothingInBetweenAndTheRampScalesWithTheSpeedChange()
         {
             var network = CreateStraightTrack();
             var trolley = CreateTrolley(network.FindEdge("T1"), 5f);
-            SetInterface(trolley, 1500f, 200f, 30000, 40000);
+            SetInterface(trolley, 1500f, 300f, 30000, 40000, slowApproachMm: 3000, rampMs: 500);
             var traffic = new TrolleyTraffic(network, 1f);
             var trolleys = new[] { trolley };
 
-            var fastest = 0f;
-            for (var i = 0; i < 4000; i++)
-            {
-                TrolleyInterfaceController.Apply(trolley, network);
-                traffic.Step(trolleys, Step, false);
-                fastest = Mathf.Max(fastest, trolley.ActualSpeedMetersPerSecond);
-            }
-
-            Assert.AreEqual(30000, ReadBarcode(network, trolley), 25f, "The reader stopped on the destination barcode.");
-            Assert.AreEqual(0f, trolley.ActualSpeedMetersPerSecond, 1e-3f);
-            Assert.LessOrEqual(fastest, 1.5f + 1e-3f, "Never faster than R1201_MaxSpeed.");
-            Assert.AreEqual("ARRIVED", trolley.Interface.ControlStatus);
-        }
-
-        [Test]
-        public void Trolley_BrakesOverTheRampAndIsSlowFromTheSlowApproachDistance()
-        {
-            var network = CreateStraightTrack();
-            var trolley = CreateTrolley(network.FindEdge("T1"), 5f);
-            SetInterface(trolley, 1500f, 300f, 30000, 40000, slowApproachMm: 3000, rampMs: 1500);
-            var traffic = new TrolleyTraffic(network, 1f);
-            var trolleys = new[] { trolley };
-
+            var setpoints = new System.Collections.Generic.HashSet<float>();
             var time = 0f;
-            var reachedFast = false;
-            var brakingStart = -1f;
-            var slowReached = -1f;
-            var distanceWhenSlow = 0f;
-            for (var i = 0; i < 4000; i++)
+            var slowSetpointTime = -1f;
+            var slowReachedTime = -1f;
+            var distanceAtSlowSetpoint = 0f;
+            var stopSetpointTime = -1f;
+            var stoppedTime = -1f;
+            for (var i = 0; i < 2000; i++)
             {
-                TrolleyInterfaceController.Apply(trolley, network);
+                trolley.Logic.Execute(network);
+                var setpoint = trolley.TargetSpeedMetersPerSecond;
+                setpoints.Add(Mathf.Round(setpoint * 1000f) / 1000f);
+                if (slowSetpointTime < 0f && Mathf.Approximately(setpoint, 0.3f))
+                {
+                    slowSetpointTime = time;
+                    distanceAtSlowSetpoint = (30000 - ReadBarcode(network, trolley)) * 0.001f;
+                }
+                if (slowSetpointTime >= 0f && stopSetpointTime < 0f && setpoint == 0f)
+                    stopSetpointTime = time;
+
                 traffic.Step(trolleys, Step, false);
                 time += Step;
-                var speed = trolley.ActualSpeedMetersPerSecond;
-                reachedFast |= speed >= 1.499f;
-                if (reachedFast && brakingStart < 0f && speed < 1.5f - 0.01f)
-                    brakingStart = time;
-                if (brakingStart >= 0f && slowReached < 0f && speed <= 0.3f + 0.02f)
-                {
-                    slowReached = time;
-                    distanceWhenSlow = (30000 - ReadBarcode(network, trolley)) * 0.001f;
-                }
+                if (slowSetpointTime >= 0f && slowReachedTime < 0f && trolley.ActualSpeedMetersPerSecond <= 0.3f + 1e-3f)
+                    slowReachedTime = time;
+                if (stopSetpointTime >= 0f && stoppedTime < 0f && trolley.ActualSpeedMetersPerSecond < 1e-3f)
+                    stoppedTime = time;
             }
 
-            Assert.Greater(brakingStart, 0f, "The trolley reached the fast speed and then braked.");
-            Assert.AreEqual(1.5f, slowReached - brakingStart, 0.3f, "Fast to slow takes the SetRamp time.");
-            Assert.AreEqual(3f, distanceWhenSlow, 0.3f, "The slow speed is reached at SlApprDist before the target.");
-            Assert.AreEqual(30000, ReadBarcode(network, trolley), 25f);
+            CollectionAssert.AreEquivalent(new[] { 0f, 0.3f, 1.5f }, setpoints, "Only the fast speed, the slow speed or zero is commanded.");
+            Assert.AreEqual(3f, distanceAtSlowSetpoint, 0.15f, "The slow speed starts SlApprDist before the target.");
+            Assert.AreEqual(0.5f * 1.2f / 1.5f, slowReachedTime - slowSetpointTime, 0.06f, "1500 to 300 mm/s is 1200 of the 1500 mm/s the ramp refers to.");
+            Assert.AreEqual(0.5f * 0.3f / 1.5f, stoppedTime - stopSetpointTime, 0.06f, "300 to 0 mm/s is 300 of the 1500 mm/s the ramp refers to.");
+            Assert.AreEqual(30000, ReadBarcode(network, trolley), 150f, "It stops just beyond the target by the ramp's stopping distance.");
+            Assert.AreEqual(0f, trolley.ActualSpeedMetersPerSecond, 1e-3f);
+            Assert.IsTrue(trolley.Interface.ControlStatus.StartsWith("ARRIVED") || trolley.Interface.ControlStatus.StartsWith("PASSED"),
+                trolley.Interface.ControlStatus);
         }
 
+        [Test]
+        public void Trolley_PassesTheTargetWithATooLongRampAndDoesNotTurnBack()
+        {
+            var network = CreateStraightTrack();
+            var trolley = CreateTrolley(network.FindEdge("T1"), 5f);
+            SetInterface(trolley, 1500f, 1500f, 30000, 40000, rampMs: 3000);
+            var traffic = new TrolleyTraffic(network, 1f);
+            var trolleys = new[] { trolley };
+
+            var slowest = 0f;
+            for (var i = 0; i < 1500; i++)
+            {
+                trolley.Logic.Execute(network);
+                traffic.Step(trolleys, Step, false);
+                slowest = Mathf.Min(slowest, trolley.ActualSpeedMetersPerSecond);
+            }
+            var stoppedAt = ReadBarcode(network, trolley);
+
+            for (var i = 0; i < 400; i++)
+            {
+                trolley.Logic.Execute(network);
+                traffic.Step(trolleys, Step, false);
+                slowest = Mathf.Min(slowest, trolley.ActualSpeedMetersPerSecond);
+            }
+
+            Assert.Greater(stoppedAt, 31500, "The 3 s ramp carries it well beyond the target.");
+            Assert.AreEqual(stoppedAt, ReadBarcode(network, trolley), "It stays where it stopped.");
+            Assert.AreEqual(0f, slowest, "It never drove backwards.");
+            StringAssert.StartsWith("PASSED", trolley.Interface.ControlStatus);
+        }
+
+        [Test]
+        public void Trolley_DrivesToANewTargetWhenTheDestinationChanges()
+        {
+            var network = CreateStraightTrack();
+            var trolley = CreateTrolley(network.FindEdge("T1"), 5f);
+            SetInterface(trolley, 1500f, 300f, 30000, 50000, slowApproachMm: 1000, rampMs: 100);
+            var traffic = new TrolleyTraffic(network, 1f);
+            var trolleys = new[] { trolley };
+
+            for (var i = 0; i < 1500; i++)
+            {
+                trolley.Logic.Execute(network);
+                traffic.Step(trolleys, Step, false);
+            }
+            Assert.AreEqual(30000, ReadBarcode(network, trolley), 100f);
+
+            TrolleyInterfaceLayout.FindTag(TrolleyInterfaceLayout.MasterToEms, "I1023_DestPos").WriteDInt(trolley.Interface.MasterToEms, 45000);
+            for (var i = 0; i < 1500; i++)
+            {
+                trolley.Logic.Execute(network);
+                traffic.Step(trolleys, Step, false);
+            }
+
+            Assert.AreEqual(45000, ReadBarcode(network, trolley), 100f);
+        }
         [Test]
         public void Trolley_AcceleratesToTheFastSpeedWithinTheRampTime()
         {
@@ -123,7 +144,7 @@ namespace IndustrialConveyor.Tests
             var time = 0f;
             while (trolley.ActualSpeedMetersPerSecond < 1.499f && time < 10f)
             {
-                TrolleyInterfaceController.Apply(trolley, network);
+                trolley.Logic.Execute(network);
                 traffic.Step(trolleys, Step, false);
                 time += Step;
             }
@@ -131,6 +152,26 @@ namespace IndustrialConveyor.Tests
             Assert.AreEqual(0.5f, time, 0.15f, "0 to MaxSpeed takes the SetRamp time (the type's own acceleration would take 5 s).");
         }
 
+        [Test]
+        public void Trolley_UsesTheTrolleyTypesOwnRampWhenSetRampIsZero()
+        {
+            var network = CreateStraightTrack();
+            var trolley = CreateTrolley(network.FindEdge("T1"), 5f);
+            SetInterface(trolley, 1500f, 300f, 30000, 40000);
+            var traffic = new TrolleyTraffic(network, 1f);
+            var trolleys = new[] { trolley };
+
+            var time = 0f;
+            while (trolley.ActualSpeedMetersPerSecond < 1.499f && time < 20f)
+            {
+                trolley.Logic.Execute(network);
+                traffic.Step(trolleys, Step, false);
+                time += Step;
+            }
+
+            Assert.AreEqual(trolley.TrolleyType.MaximumSpeedMetersPerSecond / trolley.TrolleyType.AccelerationMetersPerSecondSquared,
+                time, 0.3f);
+        }
         [Test]
         public void Trolley_ReversesWithANegativeTargetSpeedAndStopsAtTheStartOfTheTrack()
         {
@@ -203,28 +244,58 @@ namespace IndustrialConveyor.Tests
         {
             var network = CreateStraightTrack();
             var trolley = CreateTrolley(network.FindEdge("T1"), 40f);
-            SetInterface(trolley, 1500f, 200f, 30000, 60000, slowApproachMm: 2000);
+            SetInterface(trolley, 1500f, 200f, 30000, 60000, slowApproachMm: 2000, rampMs: 100);
             var traffic = new TrolleyTraffic(network, 1f);
             var trolleys = new[] { trolley };
 
             var slowest = 0f;
+            var fastest = 0f;
             var sawReverseStatus = false;
             for (var i = 0; i < 4000; i++)
             {
-                TrolleyInterfaceController.Apply(trolley, network);
+                trolley.Logic.Execute(network);
                 traffic.Step(trolleys, Step, false);
                 slowest = Mathf.Min(slowest, trolley.ActualSpeedMetersPerSecond);
+                fastest = Mathf.Max(fastest, trolley.ActualSpeedMetersPerSecond);
                 sawReverseStatus |= trolley.Interface.ControlStatus.Contains("REVERSE");
             }
 
             Assert.IsTrue(sawReverseStatus);
-            Assert.Less(slowest, -1f, "It drove backwards at the fast speed.");
-            Assert.GreaterOrEqual(slowest, -1.5f - 1e-3f);
-            Assert.AreEqual(30000, ReadBarcode(network, trolley), 25f);
+            Assert.AreEqual(-1.5f, slowest, 1e-3f, "It drove backwards at the fast speed.");
+            Assert.AreEqual(0f, fastest, "It never drove forwards.");
+            Assert.AreEqual(30000, ReadBarcode(network, trolley), 60f);
             Assert.AreEqual(0f, trolley.ActualSpeedMetersPerSecond, 1e-3f);
-            Assert.AreEqual("ARRIVED", trolley.Interface.ControlStatus);
         }
+        [TestCase(0)]
+        [TestCase(10)]
+        [TestCase(100)]
+        public void Trolley_StopsWhenItIsWithinTheOkWindowOfTheTarget(int okWindowMm)
+        {
+            var network = CreateStraightTrack();
+            var trolley = CreateTrolley(network.FindEdge("T1"), 5f);
+            SetInterface(trolley, 1500f, 300f, 30000, 40000, slowApproachMm: 1000, rampMs: 100);
+            var settings = new IndustrialConveyor.Simulation.Logic.TrolleyInternalSettings { OkWindowMillimeters = okWindowMm };
+            var traffic = new TrolleyTraffic(network, 1f);
+            var trolleys = new[] { trolley };
 
+            var trace = new System.Text.StringBuilder();
+            for (var i = 0; i < 1500; i++)
+            {
+                trolley.Logic.Execute(network, settings);
+                traffic.Step(trolleys, Step, false);
+                if (i >= 480 && i < 700 && i % 4 == 0)
+                    trace.Append($"{ReadBarcode(network, trolley)}@{trolley.ActualSpeedMetersPerSecond:F3}/{trolley.TargetSpeedMetersPerSecond:F3} ");
+            }
+
+            var stoppedAt = ReadBarcode(network, trolley);
+            UnityEngine.Debug.Log("OKTRACE window=" + okWindowMm + " " + trace);
+            Assert.AreEqual(0f, trolley.ActualSpeedMetersPerSecond, 1e-3f);
+            Assert.LessOrEqual(stoppedAt, 30000 + 3, "It does not go beyond the target.");
+            Assert.GreaterOrEqual(stoppedAt, 30000 - okWindowMm - 3, "It stops at most the window before the target.");
+            Assert.AreEqual("ARRIVED", trolley.Interface.ControlStatus);
+            if (okWindowMm == 0)
+                Assert.GreaterOrEqual(stoppedAt, 30000 - 5, "With no window it stops on the target.");
+        }
         [Test]
         public void Trolley_DoesNotMoveWhileTheForwardLimitIsBelowTheDestination()
         {
@@ -247,7 +318,7 @@ namespace IndustrialConveyor.Tests
 
             for (var i = 0; i < 400; i++)
             {
-                TrolleyInterfaceController.Apply(trolley, network);
+                trolley.Logic.Execute(network);
                 traffic.Step(trolleys, Step, false);
             }
 
@@ -263,7 +334,7 @@ namespace IndustrialConveyor.Tests
             var network = CreateStraightTrack();
             var trolley = CreateTrolley(network.FindEdge("T1"), 5f);
 
-            TrolleyInterfaceController.Apply(trolley, network);
+            trolley.Logic.Execute(network);
 
             Assert.AreEqual(1.5f, trolley.TargetSpeedMetersPerSecond);
             Assert.AreEqual("OFF", trolley.Interface.ControlStatus);
@@ -275,18 +346,6 @@ namespace IndustrialConveyor.Tests
             {
                 new[] { "EMS_Track", "T1", "", "", "", "60000" }
             });
-        }
-
-        private static float Calculate(float distance, float fast, float slow, float slowApproach, float rampSeconds)
-        {
-            return Calculate(distance, fast, slow, slowApproach, rampSeconds, out _);
-        }
-
-        private static float Calculate(float distance, float fast, float slow, float slowApproach, float rampSeconds,
-            out float rampDeceleration)
-        {
-            return TrolleyInterfaceController.CalculateTargetSpeed(distance, fast, slow, slowApproach, rampSeconds, 0.5f, 3f,
-                out rampDeceleration);
         }
 
         private static void SetInterface(TrolleyData trolley, float fastMmPerSecond, float slowMmPerSecond, int destination,

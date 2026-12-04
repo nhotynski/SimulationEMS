@@ -90,9 +90,9 @@ namespace IndustrialConveyor.Simulation.Movement
             for (var i = 0; i < count; i++)
             {
                 var trolley = trolleys[i];
-                var targetSpeed = globalEmergencyStop || trolley.IsEmergencyStopped || trolley.IsDriveFaulted
-                    ? 0f
-                    : trolley.TargetSpeedMetersPerSecond;
+                var inverter = trolley.Inverter;
+                inverter.ForceStop = globalEmergencyStop || trolley.IsEmergencyStopped || trolley.IsDriveFaulted;
+                var setpoint = inverter.ForceStop ? 0f : inverter.SetpointSpeedMetersPerSecond;
                 var deceleration = trolley.DecelerationMetersPerSecondSquared;
                 var halfLength = trolley.TrolleyType.BodyLengthMeters * 0.5f;
                 var actualSpeed = trolley.ActualSpeedMetersPerSecond;
@@ -101,59 +101,51 @@ namespace IndustrialConveyor.Simulation.Movement
                 leaderIndices[i] = -1;
                 followerIndices[i] = -1;
 
-                // Ahead is checked while the trolley drives (or is commanded) forward, behind while it reverses.
-                if (targetSpeed >= 0f || actualSpeed > 0f)
+                // The track tells the inverter how fast it may go: the speed from which the trolley can still stop before the
+                // trolley or the end of the track in its way. Ahead is checked while the trolley drives (or is commanded) forward,
+                // behind while it reverses.
+                var forwardLimit = float.PositiveInfinity;
+                var reverseLimit = float.PositiveInfinity;
+                if (setpoint >= 0f || actualSpeed > 0f)
                 {
                     FindAhead(trolley, true, out var leader, out var leaderDistance, out var obstacleDistance);
                     leaderIndices[i] = leader != null ? leader.StepIndex : -1;
                     leaderDistances[i] = leaderDistance;
-                    if (targetSpeed >= 0f)
+                    if (leader != null)
                     {
-                        if (leader != null)
-                        {
-                            var clearance = leaderDistance - (bodyLength + leader.TrolleyType.BodyLengthMeters) * 0.5f - MinimumGapMeters;
-                            targetSpeed = Mathf.Min(targetSpeed, TrolleyDriveModel.CalculateMaximumSafeSpeed(
-                                Mathf.Max(0f, leader.ActualSpeedMetersPerSecond), deceleration, Mathf.Max(0f, clearance)));
-                        }
-                        if (!float.IsPositiveInfinity(obstacleDistance))
-                        {
-                            var clearance = obstacleDistance - halfLength - MinimumGapMeters;
-                            targetSpeed = Mathf.Min(targetSpeed, TrolleyDriveModel.CalculateMaximumSafeSpeed(
-                                0f, deceleration, Mathf.Max(0f, clearance)));
-                        }
+                        var clearance = leaderDistance - (bodyLength + leader.TrolleyType.BodyLengthMeters) * 0.5f - MinimumGapMeters;
+                        forwardLimit = Mathf.Min(forwardLimit, TrolleyDriveModel.CalculateMaximumSafeSpeed(
+                            Mathf.Max(0f, leader.ActualSpeedMetersPerSecond), deceleration, Mathf.Max(0f, clearance)));
+                    }
+                    if (!float.IsPositiveInfinity(obstacleDistance))
+                    {
+                        var clearance = obstacleDistance - halfLength - MinimumGapMeters;
+                        forwardLimit = Mathf.Min(forwardLimit, TrolleyDriveModel.CalculateMaximumSafeSpeed(
+                            0f, deceleration, Mathf.Max(0f, clearance)));
                     }
                 }
-                if (targetSpeed < 0f || actualSpeed < 0f)
+                if (setpoint < 0f || actualSpeed < 0f)
                 {
                     FindBehind(trolley, out var behind, out var behindDistance, out var endDistance);
                     followerIndices[i] = behind != null ? behind.StepIndex : -1;
                     followerDistances[i] = behindDistance;
-                    if (targetSpeed < 0f)
+                    if (behind != null)
                     {
-                        if (behind != null)
-                        {
-                            var clearance = behindDistance - (bodyLength + behind.TrolleyType.BodyLengthMeters) * 0.5f - MinimumGapMeters;
-                            targetSpeed = Mathf.Max(targetSpeed, -TrolleyDriveModel.CalculateMaximumSafeSpeed(
-                                Mathf.Max(0f, -behind.ActualSpeedMetersPerSecond), deceleration, Mathf.Max(0f, clearance)));
-                        }
-                        if (!float.IsPositiveInfinity(endDistance))
-                        {
-                            var clearance = endDistance - halfLength - MinimumGapMeters;
-                            targetSpeed = Mathf.Max(targetSpeed, -TrolleyDriveModel.CalculateMaximumSafeSpeed(
-                                0f, deceleration, Mathf.Max(0f, clearance)));
-                        }
+                        var clearance = behindDistance - (bodyLength + behind.TrolleyType.BodyLengthMeters) * 0.5f - MinimumGapMeters;
+                        reverseLimit = Mathf.Min(reverseLimit, TrolleyDriveModel.CalculateMaximumSafeSpeed(
+                            Mathf.Max(0f, -behind.ActualSpeedMetersPerSecond), deceleration, Mathf.Max(0f, clearance)));
+                    }
+                    if (!float.IsPositiveInfinity(endDistance))
+                    {
+                        var clearance = endDistance - halfLength - MinimumGapMeters;
+                        reverseLimit = Mathf.Min(reverseLimit, TrolleyDriveModel.CalculateMaximumSafeSpeed(
+                            0f, deceleration, Mathf.Max(0f, clearance)));
                     }
                 }
 
-                var nextSpeed = TrolleyDriveModel.AdvanceSignedSpeed(
-                    actualSpeed,
-                    targetSpeed,
-                    trolley.TrolleyType.MaximumSpeedMetersPerSecond,
-                    trolley.AccelerationOverrideMetersPerSecondSquared > 0f
-                        ? trolley.AccelerationOverrideMetersPerSecondSquared
-                        : trolley.AccelerationMetersPerSecondSquared,
-                    Mathf.Max(deceleration, trolley.BrakingBoostMetersPerSecondSquared),
-                    deltaTimeSeconds);
+                inverter.ForwardSpeedLimitMetersPerSecond = forwardLimit;
+                inverter.ReverseSpeedLimitMetersPerSecond = reverseLimit;
+                var nextSpeed = inverter.Calculate(deltaTimeSeconds);
                 nextSpeeds[i] = nextSpeed;
                 advances[i] = (actualSpeed + nextSpeed) * 0.5f * deltaTimeSeconds;
                 if (trolley.IsCarried)

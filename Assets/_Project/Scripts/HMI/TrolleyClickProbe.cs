@@ -32,7 +32,12 @@ namespace IndustrialConveyor.Simulation.HMI
         private TrolleySimulationManager simulationManager;
         private int clickCount;
         private bool expanded;
-        private int selectedTypeIndex;
+        private const string DefaultLengthText = "3000";
+
+        private string addLengthInput;
+        private string addManyCountInput;
+        private string addManyFromInput;
+        private string addManyToInput;
         private string addPositionInput;
         private bool addPositionInitialized;
         private string panelError;
@@ -480,35 +485,93 @@ namespace IndustrialConveyor.Simulation.HMI
 
         private void DrawAddControls()
         {
-            var availableTypes = simulationManager.AvailableTrolleyTypes;
             GUILayout.BeginHorizontal();
             GUILayout.Label("ADD TROLLEY", headingStyle, GUILayout.Width(112f));
-            if (availableTypes == null || availableTypes.Count == 0)
-            {
-                GUILayout.Label("No trolley types configured.", errorStyle);
-                GUILayout.EndHorizontal();
-                return;
-            }
-
-            selectedTypeIndex = Mathf.Clamp(selectedTypeIndex, 0, availableTypes.Count - 1);
-            var typeNames = new string[availableTypes.Count];
-            for (var index = 0; index < availableTypes.Count; index++)
-                typeNames[index] = availableTypes[index] != null ? availableTypes[index].DisplayName : "Missing type";
-            selectedTypeIndex = GUILayout.SelectionGrid(selectedTypeIndex, typeNames,
-                Mathf.Min(availableTypes.Count, 3), buttonStyle, GUILayout.ExpandWidth(true));
+            GUILayout.Label("LENGTH mm", statusStyle, GUILayout.Width(76f));
+            addLengthInput = GUILayout.TextField(addLengthInput ?? DefaultLengthText, fieldStyle, GUILayout.Width(112f));
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
             GUILayout.Label("POSITION (barcode)", statusStyle, GUILayout.Width(112f));
-            if (!addPositionInitialized && availableTypes[selectedTypeIndex] != null)
+            if (!addPositionInitialized)
             {
-                RefreshSuggestedPosition(availableTypes[selectedTypeIndex]);
+                if (TryGetLengthType(out var suggestionType, false))
+                    RefreshSuggestedPosition(suggestionType);
                 addPositionInitialized = true;
             }
             addPositionInput = GUILayout.TextField(addPositionInput ?? "0", fieldStyle, GUILayout.Width(112f));
-            if (GUILayout.Button("ADD", buttonStyle, GUILayout.Width(70f), GUILayout.Height(28f)))
-                AddSelectedTrolley(availableTypes[selectedTypeIndex]);
+            if (GUILayout.Button("ADD", buttonStyle, GUILayout.Width(70f), GUILayout.Height(28f)) &&
+                TryGetLengthType(out var type, true))
+                AddSelectedTrolley(type);
             GUILayout.EndHorizontal();
+
+            // Evenly spaced between two barcodes, with the length typed above.
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("ADD MANY", statusStyle, GUILayout.Width(112f));
+            GUILayout.Label("COUNT", statusStyle, GUILayout.Width(46f));
+            addManyCountInput = GUILayout.TextField(addManyCountInput ?? "10", fieldStyle, GUILayout.Width(60f));
+            GUILayout.Label("FROM", statusStyle, GUILayout.Width(40f));
+            addManyFromInput = GUILayout.TextField(addManyFromInput ?? string.Empty, fieldStyle, GUILayout.Width(100f));
+            GUILayout.Label("TO", statusStyle, GUILayout.Width(26f));
+            addManyToInput = GUILayout.TextField(addManyToInput ?? string.Empty, fieldStyle, GUILayout.Width(100f));
+            if (GUILayout.Button("ADD MANY", buttonStyle, GUILayout.Width(90f), GUILayout.Height(28f)) &&
+                TryGetLengthType(out var manyType, true))
+                AddManyTrolleys(manyType);
+            GUILayout.EndHorizontal();
+        }
+
+        private void AddManyTrolleys(IndustrialConveyor.Simulation.TrolleyTypes.TrolleyTypeDefinition trolleyType)
+        {
+            if (!int.TryParse((addManyCountInput ?? string.Empty).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out var count))
+            {
+                panelError = "Enter the number of trolleys as a whole number.";
+                panelMessage = null;
+                return;
+            }
+
+            try
+            {
+                var added = simulationManager.AddTrolleysBetweenBarcodes(trolleyType, count, addManyFromInput, addManyToInput,
+                    out var movedCount);
+                scrollPosition.y = float.MaxValue;
+                panelMessage = $"Added {added.Count} trolleys ({trolleyType.DisplayName}) from barcode " +
+                               $"{simulationManager.GetBarcode(added[0])} to {simulationManager.GetBarcode(added[added.Count - 1])}.";
+                if (movedCount > 0)
+                    panelMessage += $" {movedCount} placed further along to keep clear of other trolleys.";
+                panelError = null;
+                Debug.Log(panelMessage, this);
+            }
+            catch (Exception exception)
+            {
+                panelError = exception.Message;
+                panelMessage = null;
+            }
+        }
+
+        // The trolley type is created from the typed length (whole millimeters, for example 4700 or 3456).
+        private bool TryGetLengthType(out IndustrialConveyor.Simulation.TrolleyTypes.TrolleyTypeDefinition type, bool reportErrors)
+        {
+            type = null;
+            if (!int.TryParse((addLengthInput ?? DefaultLengthText).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out var millimeters))
+            {
+                if (reportErrors)
+                    panelError = "Enter the trolley length as a whole number of millimeters.";
+                return false;
+            }
+
+            try
+            {
+                type = simulationManager.GetTrolleyTypeForLength(millimeters);
+                return true;
+            }
+            catch (Exception exception)
+            {
+                if (reportErrors)
+                    panelError = exception.Message;
+                return false;
+            }
         }
 
         private void RefreshSuggestedPosition(IndustrialConveyor.Simulation.TrolleyTypes.TrolleyTypeDefinition trolleyType)

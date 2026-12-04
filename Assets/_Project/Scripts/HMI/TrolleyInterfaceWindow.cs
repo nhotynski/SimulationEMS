@@ -1,5 +1,8 @@
+using System;
+using System.Globalization;
 using System.Collections.Generic;
 using IndustrialConveyor.Simulation.Communication;
+using IndustrialConveyor.Simulation.Logic;
 using IndustrialConveyor.Simulation.Movement;
 using UnityEngine;
 
@@ -33,6 +36,8 @@ namespace IndustrialConveyor.Simulation.HMI
         private GUIStyle fieldStyle;
         private string editBufferOwner;
         private string editBuffer;
+        private bool editInvalid;
+        private string parameterMessage;
 
         private void Awake()
         {
@@ -90,8 +95,8 @@ namespace IndustrialConveyor.Simulation.HMI
             if (GUILayout.Button("COLLAPSE", buttonStyle, GUILayout.Width(82f), GUILayout.Height(28f)))
                 expanded = false;
             GUILayout.EndHorizontal();
-            GUILayout.Label($"EMS1>Master is read only; Master>EMS1 can be edited  |  {TrolleyInterfaceLayout.ImageSizeBytes} B per direction, " +
-                            "Siemens big-endian", statusStyle);
+            GUILayout.Label($"EMS1>Master is read only; Master>EMS1 can be edited (type a value, Enter applies it)  |  " +
+                            $"{TrolleyInterfaceLayout.ImageSizeBytes} B per direction, Siemens big-endian", statusStyle);
             GUILayout.Space(4f);
 
             var trolleys = simulationManager.Trolleys;
@@ -112,11 +117,15 @@ namespace IndustrialConveyor.Simulation.HMI
             GUILayout.Label(interfaceData.ControlStatus, interfaceData.ControlEnabled ? labelStyle : statusStyle);
             GUILayout.EndHorizontal();
             GUILayout.Label("Speeds in mm/s, positions and distances are barcode mm. DestPos = target, MaxSpeed = fast, MinSpeed = slow, " +
-                            "SlApprDist = distance before the target where slow driving starts, SetRamp = ms to accelerate to fast and " +
-                            "to brake from fast to slow; " +
-                            "no movement when DestPos is above LimSwSWFwd or below LimSwSWRev. The trolley drives backwards when " +
+                            "SlApprDist = distance before the target from which it drives slow (fast before it, nothing in between), " +
+                            "SetRamp = ms to change the speed by 1500 mm/s (smaller changes take proportionally less; 0 = the trolley type's own ramps; a ramp that is too long passes " +
+                            "the target and the trolley does not turn back). " +
+                            "No movement when DestPos is above LimSwSWFwd or below LimSwSWRev. The trolley drives backwards when " +
                             "the target is closer behind it.", statusStyle);
             GUILayout.Space(2f);
+            DrawInternalSettings();
+            DrawParameterButtons(selected);
+            GUILayout.Space(4f);
 
             var columnWidth = (windowRect.width - 20f - 32f) * 0.5f;
             tagScroll = GUILayout.BeginScrollView(tagScroll, GUILayout.ExpandHeight(true));
@@ -233,8 +242,8 @@ namespace IndustrialConveyor.Simulation.HMI
             GUILayout.EndVertical();
         }
 
-        // Bits toggle on click; numbers are typed. While a field has focus the typed text is kept as typed and every valid
-        // value is written straight away.
+        // Bits toggle on click; numbers are typed. The typed text is only kept as text while the field has focus: Enter writes it
+        // to the image (an invalid value stays in the field in red), leaving the field without Enter discards it.
         private void DrawEditor(InterfaceTag tag, byte[] image, float width)
         {
             if (tag.Type == InterfaceTagType.Bool)
@@ -245,21 +254,122 @@ namespace IndustrialConveyor.Simulation.HMI
                 return;
             }
 
-            var controlName = "InterfaceTag_" + tag.Name;
-            GUI.SetNextControlName(controlName);
+            DrawEntryField("InterfaceTag_" + tag.Name, tag.FormatValue(image), width, text => tag.TryWriteText(image, text));
+        }
+
+        // A text field that applies its value only on Enter: the typed text lives in a buffer while the field has focus, an invalid
+        // value stays in the field in red, and leaving the field without Enter discards the text.
+        private void DrawEntryField(string controlName, string currentText, float width, Func<string, bool> tryApply)
+        {
             var focused = GUI.GetNameOfFocusedControl() == controlName;
             if (!focused && editBufferOwner == controlName)
+            {
                 editBufferOwner = null;
-            var shown = focused && editBufferOwner == controlName ? editBuffer : tag.FormatValue(image);
+                editInvalid = false;
+            }
+
+            var current = Event.current;
+            var enterPressed = focused && current.type == EventType.KeyDown &&
+                               (current.keyCode == KeyCode.Return || current.keyCode == KeyCode.KeypadEnter);
+            if (enterPressed)
+            {
+                current.Use();
+                if (editBufferOwner != controlName)
+                {
+                    GUI.FocusControl(null);
+                }
+                else if (tryApply(editBuffer))
+                {
+                    editBufferOwner = null;
+                    editInvalid = false;
+                    GUI.FocusControl(null);
+                }
+                else
+                {
+                    editInvalid = true;
+                }
+            }
+
+            GUI.SetNextControlName(controlName);
+            var typing = focused && editBufferOwner == controlName;
+            var shown = typing ? editBuffer : currentText;
+            var previousColor = GUI.color;
+            if (typing && editInvalid)
+                GUI.color = new Color(1f, 0.5f, 0.45f);
             var edited = GUILayout.TextField(shown, fieldStyle, GUILayout.Width(width));
+            GUI.color = previousColor;
             if (edited == shown)
                 return;
 
             editBufferOwner = controlName;
             editBuffer = edited;
-            tag.TryWriteText(image, edited);
+            editInvalid = false;
         }
 
+        // Copies the master to EMS parameters (the red-marked editable column) between trolleys and keeps the startup set.
+        private void DrawParameterButtons(TrolleyData selected)
+        {
+            var store = simulationManager.Parameters;
+            var image = selected.Interface.MasterToEms;
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("REMEMBER PARAMETERS", buttonStyle, GUILayout.Width(190f), GUILayout.Height(26f)))
+            {
+                store.Remember(image, selected.TrolleyId);
+                parameterMessage = $"Remembered the parameters of {selected.TrolleyId}.";
+            }
+
+            var previousEnabled = GUI.enabled;
+            GUI.enabled = previousEnabled && store.HasRemembered;
+            if (GUILayout.Button("LOAD PARAMETERS", buttonStyle, GUILayout.Width(170f), GUILayout.Height(26f)) &&
+                store.TryLoadRemembered(image))
+            {
+                editBufferOwner = null;
+                GUI.FocusControl(null);
+                parameterMessage = $"Loaded the parameters of {store.RememberedFrom} into {selected.TrolleyId}.";
+            }
+            GUI.enabled = previousEnabled;
+
+            if (GUILayout.Button("SAVE AS STARTUP VALUES", buttonStyle, GUILayout.Width(210f), GUILayout.Height(26f)))
+            {
+                store.SaveStartup(image);
+                parameterMessage = $"Saved the parameters of {selected.TrolleyId} as startup values: every trolley gets them when " +
+                                   "the program starts and when it is added.";
+            }
+
+            GUI.enabled = previousEnabled && store.HasStartup;
+            if (GUILayout.Button("CLEAR STARTUP VALUES", buttonStyle, GUILayout.Width(190f), GUILayout.Height(26f)))
+            {
+                store.ClearStartup();
+                parameterMessage = "Startup values cleared: new trolleys start with zeros.";
+            }
+            GUI.enabled = previousEnabled;
+            GUILayout.EndHorizontal();
+
+            var state = store.HasRemembered ? $"Remembered: parameters of {store.RememberedFrom}.  " : "Nothing remembered.  ";
+            state += store.HasStartup ? "Startup values saved." : "No startup values.";
+            GUILayout.Label(string.IsNullOrEmpty(parameterMessage) ? state : parameterMessage + "  |  " + state, statusStyle);
+        }
+
+        // Settings of the trolley logic that are not part of the PLC interface; common to every trolley.
+        private void DrawInternalSettings()
+        {
+            var settings = simulationManager.InternalSettings;
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("INTERNAL SETTINGS (all trolleys)", headingStyle, GUILayout.Width(290f));
+            GUILayout.Label("OK WINDOW mm", labelStyle, GUILayout.Width(110f));
+            DrawEntryField("InternalSetting_OkWindow", settings.OkWindowMillimeters.ToString(CultureInfo.InvariantCulture), 70f, text =>
+            {
+                if (!int.TryParse(text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var millimeters) ||
+                    millimeters < 0 || millimeters > TrolleyInternalSettings.MaximumOkWindowMillimeters)
+                    return false;
+                settings.OkWindowMillimeters = millimeters;
+                settings.Save();
+                return true;
+            });
+            GUILayout.Label($"in-position window: the trolley stops when it is this close to DestPos (0-" +
+                            $"{TrolleyInternalSettings.MaximumOkWindowMillimeters}, Enter applies)", statusStyle);
+            GUILayout.EndHorizontal();
+        }
         private GUIStyle GetValueStyle(InterfaceTag tag, byte[] image)
         {
             if (tag.Type != InterfaceTagType.Bool)

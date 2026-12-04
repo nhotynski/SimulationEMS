@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using IndustrialConveyor.Simulation.Communication;
+using IndustrialConveyor.Simulation.Logic;
 using IndustrialConveyor.Simulation.Suspension;
 using IndustrialConveyor.Simulation.Track;
 using IndustrialConveyor.Simulation.TrolleyTypes;
@@ -41,6 +42,9 @@ namespace IndustrialConveyor.Simulation.Movement
             InitialEdge = edge;
             InitialPositionMeters = simulationPositionMeters;
             SimulationPositionMeters = simulationPositionMeters;
+            Inverter = new FrequencyInverter(TrolleyType.MaximumSpeedMetersPerSecond, TrolleyType.AccelerationMetersPerSecondSquared,
+                TrolleyType.DecelerationMetersPerSecondSquared);
+            Logic = new TrolleyLogic(this);
             TargetSpeedMetersPerSecond = targetSpeedMetersPerSecond;
             DriveState = TrolleyDriveState.Ready;
             OperatingState = TrolleyOperatingState.Stopped;
@@ -59,10 +63,24 @@ namespace IndustrialConveyor.Simulation.Movement
         public float SimulationPositionMeters { get; internal set; }
 
         /// <summary>Gets the actual simulated speed in meters per second; negative while the trolley reverses.</summary>
-        public float ActualSpeedMetersPerSecond { get; internal set; }
+        public float ActualSpeedMetersPerSecond
+        {
+            get => Inverter.ActualSpeedMetersPerSecond;
+            internal set => Inverter.ActualSpeedMetersPerSecond = value;
+        }
 
         /// <summary>Gets the commanded speed in meters per second; negative commands reverse travel.</summary>
-        public float TargetSpeedMetersPerSecond { get; internal set; }
+        public float TargetSpeedMetersPerSecond
+        {
+            get => Inverter.SetpointSpeedMetersPerSecond;
+            internal set => Inverter.SetpointSpeedMetersPerSecond = value;
+        }
+
+        /// <summary>Gets the frequency inverter of the trolley; it holds the speed setpoint, the ramps and the actual speed.</summary>
+        public FrequencyInverter Inverter { get; }
+
+        /// <summary>Gets the trolley logic that drives the inverter from the PLC interface.</summary>
+        public TrolleyLogic Logic { get; }
 
         /// <summary>Gets the configured acceleration in meters per second squared.</summary>
         public float AccelerationMetersPerSecondSquared => TrolleyType.AccelerationMetersPerSecondSquared;
@@ -84,14 +102,6 @@ namespace IndustrialConveyor.Simulation.Movement
 
         internal TrolleySuspension Suspension { get; }
 
-        /// <summary>
-        /// Gets a drive deceleration (m/s^2) that replaces the type's deceleration while it is higher, set by the interface control
-        /// for a commanded braking ramp. Spacing safety calculations keep using the type's deceleration.
-        /// </summary>
-        internal float BrakingBoostMetersPerSecondSquared { get; set; }
-
-        /// <summary>Gets an acceleration (m/s^2) that replaces the type's acceleration while it is above zero, set by the interface control from SetRamp.</summary>
-        internal float AccelerationOverrideMetersPerSecondSquared { get; set; }
         internal int StepIndex { get; set; }
         internal TrackEdge InitialEdge { get; set; }
         internal float InitialPositionMeters { get; set; }

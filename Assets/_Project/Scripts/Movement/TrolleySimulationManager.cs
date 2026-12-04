@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using IndustrialConveyor.Simulation.Core;
+using IndustrialConveyor.Simulation.Logic;
 using IndustrialConveyor.Simulation.Suspension;
 using IndustrialConveyor.Simulation.Track;
 using IndustrialConveyor.Simulation.TrolleyTypes;
@@ -26,6 +27,7 @@ namespace IndustrialConveyor.Simulation.Movement
 
         private readonly List<TrolleyData> trolleys = new List<TrolleyData>();
         private readonly List<TrolleySuspension> suspensionPool = new List<TrolleySuspension>();
+        private readonly Dictionary<int, TrolleyTypeDefinition> lengthTypes = new Dictionary<int, TrolleyTypeDefinition>();
         private TrackNetwork network;
         private TrolleyTraffic traffic;
         private float accumulatorSeconds;
@@ -48,6 +50,12 @@ namespace IndustrialConveyor.Simulation.Movement
         /// <summary>Gets the track network shared by the trolley drives.</summary>
         public TrackNetwork Network => network;
 
+        /// <summary>Gets the internal settings of the trolley logic, common to every trolley.</summary>
+        public TrolleyInternalSettings InternalSettings { get; private set; } = new TrolleyInternalSettings();
+
+        /// <summary>Gets the store that copies master to EMS parameters between trolleys and keeps the startup set.</summary>
+        public TrolleyParameterStore Parameters { get; } = new TrolleyParameterStore();
+
         /// <summary>Gets the traffic logic (spacing, switches, merges).</summary>
         public TrolleyTraffic Traffic => traffic;
 
@@ -64,8 +72,54 @@ namespace IndustrialConveyor.Simulation.Movement
         private void Awake()
         {
             Application.runInBackground = true;
+            InternalSettings = TrolleyInternalSettings.Load();
+            Parameters.LoadStartup();
             ResolveAvailableTrolleyTypes();
             Initialize();
+        }
+
+        private void OnDestroy()
+        {
+            foreach (var type in lengthTypes.Values)
+            {
+                if (type == null)
+                    continue;
+                if (Application.isPlaying)
+                    Destroy(type);
+                else
+                    DestroyImmediate(type);
+            }
+            lengthTypes.Clear();
+        }
+
+        /// <summary>
+        /// Gets a trolley type with the given body length in millimeters (for example 4700 or 3456). The type is created from
+        /// the 3 m trolley type the first time a length is used; see <see cref="TrolleyTypeDefinition.CreateWithLength"/>.
+        /// </summary>
+        public TrolleyTypeDefinition GetTrolleyTypeForLength(int lengthMillimeters)
+        {
+            if (lengthTypes.TryGetValue(lengthMillimeters, out var existing) && existing != null)
+                return existing;
+
+            if (!initialized)
+                Initialize();
+            TrolleyTypeDefinition template = null;
+            var availableTypes = AvailableTrolleyTypes;
+            for (var index = 0; availableTypes != null && index < availableTypes.Count; index++)
+            {
+                var candidate = availableTypes[index];
+                if (candidate != null && (template == null ||
+                                          Mathf.Abs(candidate.BodyLengthMeters - 3f) < Mathf.Abs(template.BodyLengthMeters - 3f)))
+                    template = candidate;
+            }
+            if (template == null && suspensionPool.Count > 0)
+                template = suspensionPool[0].TrolleyType;
+            if (template == null)
+                throw new InvalidOperationException("No trolley type is available to base the trolley length on.");
+
+            var created = TrolleyTypeDefinition.CreateWithLength(template, lengthMillimeters * 0.001f);
+            lengthTypes[lengthMillimeters] = created;
+            return created;
         }
 
         private void ResolveAvailableTrolleyTypes()
@@ -239,6 +293,148 @@ namespace IndustrialConveyor.Simulation.Movement
             globalEmergencyStop = false;
         }
 
+        /// <summary>Gets the largest number of trolleys that can be on the track.</summary>
+        public const int MaximumTrolleys = 500;
+
+        /// <summary>
+        /// Adds <paramref name="count"/> trolleys of one type evenly spaced along the route between two barcode values: the first
+        /// reads <paramref name="fromBarcode"/> and the last <paramref name="toBarcode"/> (a single trolley goes to the first value).
+        /// A trolley whose place is taken by a trolley that is already on the track is placed further along, just clear of it,
+        /// and the following ones keep their distance from it; <paramref name="movedCount"/> says how many were moved this way.
+        /// All trolleys are added or, when one does not fit, none.
+        /// </summary>
+        public IReadOnlyList<TrolleyData> AddTrolleysBetweenBarcodes(TrolleyTypeDefinition trolleyType, int count, string fromBarcode,
+            string toBarcode, out int movedCount)
+        {
+            movedCount = 0;
+            if (!initialized)
+                Initialize();
+            if (trolleyType == null)
+                throw new ArgumentNullException(nameof(trolleyType));
+            if (count < 1)
+                throw new ArgumentOutOfRangeException(nameof(count), "Enter how many trolleys to add (at least 1).");
+            if (trolleys.Count + count > MaximumTrolleys)
+                throw new InvalidOperationException(
+                    $"The maximum number of trolleys is {MaximumTrolleys}; there are {trolleys.Count} and {count} were requested.");
+            if (!TryResolveCenterFromBarcode(trolleyType, fromBarcode, out var start, out var error))
+                throw new InvalidOperationException("Start barcode: " + error);
+
+            var pitchMeters = 0f;
+            if (count > 1)
+            {
+                if (!TryResolveCenterFromBarcode(trolleyType, toBarcode, out var end, out error))
+                    throw new InvalidOperationException("End barcode: " + error);
+                if (!network.TryGetDistanceAhead(start.Edge, start.Meters, end, network.TotalLengthMeters + 1f, 0.0005f,
+                        out var distanceMeters))
+                    throw new InvalidOperationException(
+                        $"Barcode {toBarcode?.Trim()} is not ahead of barcode {fromBarcode?.Trim()} on the active route.");
+
+                pitchMeters = distanceMeters / (count - 1);
+                var requiredMeters = trolleyType.BodyLengthMeters + minimumGapMeters;
+                if (pitchMeters < requiredMeters - 0.001f)
+                    throw new InvalidOperationException(
+                        $"{count} trolleys of {Mathf.RoundToInt(trolleyType.BodyLengthMeters * 1000f)} mm need at least " +
+                        $"{Mathf.CeilToInt(requiredMeters * 1000f)} mm between their centers, but barcodes {fromBarcode?.Trim()} to " +
+                        $"{toBarcode?.Trim()} give {Mathf.RoundToInt(pitchMeters * 1000f)} mm. Use fewer trolleys, a shorter length " +
+                        "or a longer range.");
+            }
+
+            var requiredPitchMeters = trolleyType.BodyLengthMeters + minimumGapMeters;
+            var blocked = CollectBlockedIntervals(trolleyType, start);
+            var routeLengthMeters = network.TotalLengthMeters;
+            var added = new List<TrolleyData>(count);
+            var index = 0;
+            var previousMeters = float.NegativeInfinity;
+            try
+            {
+                for (; index < count; index++)
+                {
+                    // Keep the grid, but never closer than the minimum to the previous trolley or inside a trolley that stands there.
+                    var gridMeters = index * pitchMeters;
+                    var meters = SkipBlocked(Mathf.Max(gridMeters, previousMeters + requiredPitchMeters), blocked);
+                    if (meters > gridMeters + 0.001f)
+                        movedCount++;
+                    if (meters > routeLengthMeters)
+                        throw new InvalidOperationException(
+                            $"There is no room on the track for trolley {index + 1} of {count} after moving past the trolleys that " +
+                            "are already there. Nothing was added. Use fewer trolleys or a shorter length.");
+                    previousMeters = meters;
+
+                    var location = network.ResolveOffset(start.Edge, start.Meters, meters, null);
+                    var newId = GenerateTrolleyId();
+                    try
+                    {
+                        added.Add(AddTrolley(trolleyType, location));
+                    }
+                    catch (InvalidOperationException exception)
+                    {
+                        throw new InvalidOperationException(
+                            $"Trolley {index + 1} of {count} (barcode {GetBarcodeForCenter(trolleyType, location)}) does not fit: " +
+                            exception.Message.Replace(newId, "the new trolley") +
+                            " Nothing was added. Move that trolley or choose another range.");
+                    }
+                }
+            }
+            catch
+            {
+                foreach (var trolley in added)
+                {
+                    trolleys.Remove(trolley);
+                    suspensionPool.Remove(trolley.Suspension);
+                    DestroyTrolleyObject(trolley.Suspension.gameObject);
+                }
+                movedCount = 0;
+                throw;
+            }
+            return added;
+        }
+
+        /// <summary>Adds trolleys evenly between two barcodes; see the overload with <c>movedCount</c>.</summary>
+        public IReadOnlyList<TrolleyData> AddTrolleysBetweenBarcodes(TrolleyTypeDefinition trolleyType, int count, string fromBarcode,
+            string toBarcode)
+        {
+            return AddTrolleysBetweenBarcodes(trolleyType, count, fromBarcode, toBarcode, out _);
+        }
+
+        // Where a new trolley's center must not be, as distances along the route from the start location: every trolley that is
+        // already on the track blocks +- (half of both bodies + the minimum gap) around its own position, ahead of the start
+        // and (for a trolley standing behind it) before it.
+        private List<KeyValuePair<float, float>> CollectBlockedIntervals(TrolleyTypeDefinition newType, TrackLocation start)
+        {
+            var blocked = new List<KeyValuePair<float, float>>();
+            var limit = network.TotalLengthMeters + 1f;
+            foreach (var existing in trolleys)
+            {
+                var half = (newType.BodyLengthMeters + existing.TrolleyType.BodyLengthMeters) * 0.5f + minimumGapMeters;
+                var at = new TrackLocation(existing.Edge, existing.SimulationPositionMeters);
+                if (network.TryGetDistanceAhead(start.Edge, start.Meters, at, limit, 0.0005f, out var ahead))
+                    blocked.Add(new KeyValuePair<float, float>(ahead, half));
+                if (network.TryGetDistanceBehind(start.Edge, start.Meters, null, at, limit, 0.0005f, out var behind))
+                    blocked.Add(new KeyValuePair<float, float>(-behind, half));
+            }
+            return blocked;
+        }
+
+        private static float SkipBlocked(float meters, List<KeyValuePair<float, float>> blocked)
+        {
+            // Moving past one trolley can land inside the next one, so repeat until nothing blocks the place.
+            for (var pass = 0; pass <= blocked.Count; pass++)
+            {
+                var moved = false;
+                foreach (var interval in blocked)
+                {
+                    if (Mathf.Abs(meters - interval.Key) < interval.Value - 0.0005f)
+                    {
+                        meters = interval.Key + interval.Value;
+                        moved = true;
+                    }
+                }
+                if (!moved)
+                    break;
+            }
+            return meters;
+        }
+
         /// <summary>Adds a trolley of the selected type at a distance along the main route (the loop on a simple loop).</summary>
         public TrolleyData AddTrolley(TrolleyTypeDefinition trolleyType, float positionMeters)
         {
@@ -258,8 +454,8 @@ namespace IndustrialConveyor.Simulation.Movement
                 throw new ArgumentNullException(nameof(trolleyType));
             if (!trolleyType.TryValidate(out var typeError))
                 throw new ArgumentException(typeError, nameof(trolleyType));
-            if (trolleys.Count >= 100)
-                throw new InvalidOperationException("The maximum number of trolleys is 100.");
+            if (trolleys.Count >= MaximumTrolleys)
+                throw new InvalidOperationException($"The maximum number of trolleys is {MaximumTrolleys}.");
             location = NormalizeLocation(location);
 
             var template = suspensionPool.Find(suspension => suspension.TrolleyType == trolleyType) ?? suspensionPool[0];
@@ -447,7 +643,7 @@ namespace IndustrialConveyor.Simulation.Movement
 
             traffic.MinimumGapMeters = minimumGapMeters;
             foreach (var trolley in trolleys)
-                TrolleyInterfaceController.Apply(trolley, network);
+                trolley.Logic.Execute(network, InternalSettings);
             traffic.Step(trolleys, deltaTimeSeconds, globalEmergencyStop);
             foreach (var trolley in trolleys)
                 UpdateState(trolley);
@@ -624,12 +820,14 @@ namespace IndustrialConveyor.Simulation.Movement
             var targetSpeed = startMovingOnPlay
                 ? Mathf.Min(initialTargetSpeedMetersPerSecond, suspension.TrolleyType.MaximumSpeedMetersPerSecond)
                 : 0f;
-            return new TrolleyData($"T-{index + 1:000}", suspension, location.Edge, location.Meters, targetSpeed);
+            var trolley = new TrolleyData($"T-{index + 1:000}", suspension, location.Edge, location.Meters, targetSpeed);
+            Parameters.ApplyStartup(trolley.Interface.MasterToEms);
+            return trolley;
         }
 
         private string GenerateTrolleyId()
         {
-            for (var index = 1; index <= 100; index++)
+            for (var index = 1; index <= MaximumTrolleys; index++)
             {
                 var candidate = $"T-{index:000}";
                 if (FindTrolley(candidate) == null)

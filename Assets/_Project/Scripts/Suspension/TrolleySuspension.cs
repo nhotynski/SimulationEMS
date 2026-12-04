@@ -204,6 +204,11 @@ namespace IndustrialConveyor.Simulation.Suspension
                 rearWheelInstance = FindExistingVisual(rearWheelAssemblyAnchor, "Rear Wheel Assembly") ??
                                     Instantiate(trolleyType.WheelAssemblyPrefab, rearWheelAssemblyAnchor, false);
 
+            // Nothing else may stay on the anchors (for example visuals of the type this trolley was cloned from).
+            RemoveOtherChildren(bodyAnchor, bodyInstance);
+            RemoveOtherChildren(frontWheelAssemblyAnchor, frontWheelInstance);
+            RemoveOtherChildren(rearWheelAssemblyAnchor, rearWheelInstance);
+
             bodyInstance.name = $"{trolleyType.TypeId}_Body";
             frontWheelInstance.name = "Front Wheel Assembly";
             rearWheelInstance.name = "Rear Wheel Assembly";
@@ -226,12 +231,32 @@ namespace IndustrialConveyor.Simulation.Suspension
                 return;
 
             for (var index = anchor.childCount - 1; index >= 0; index--)
+                DestroyVisual(anchor.GetChild(index).gameObject);
+        }
+
+        private static void RemoveOtherChildren(Transform anchor, GameObject keep)
+        {
+            for (var index = anchor.childCount - 1; index >= 0; index--)
             {
                 var child = anchor.GetChild(index).gameObject;
-                if (Application.isPlaying)
-                    Destroy(child);
-                else
-                    DestroyImmediate(child);
+                if (child != keep)
+                    DestroyVisual(child);
+            }
+        }
+
+        // In play mode Destroy only takes effect at the end of the frame, so the visual is hidden and detached at once: it can
+        // no longer be found by name and does not show next to the new visuals.
+        private static void DestroyVisual(GameObject visual)
+        {
+            if (Application.isPlaying)
+            {
+                visual.SetActive(false);
+                visual.transform.SetParent(null, false);
+                Destroy(visual);
+            }
+            else
+            {
+                DestroyImmediate(visual);
             }
         }
 
