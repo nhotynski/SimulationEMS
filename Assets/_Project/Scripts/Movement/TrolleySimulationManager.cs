@@ -56,6 +56,9 @@ namespace IndustrialConveyor.Simulation.Movement
         /// <summary>Gets the store that copies master to EMS parameters between trolleys and keeps the startup set.</summary>
         public TrolleyParameterStore Parameters { get; } = new TrolleyParameterStore();
 
+        /// <summary>Gets the height profile of the lifting trolleys, common to all of them.</summary>
+        public LiftHeightProfile HeightProfile { get; } = new LiftHeightProfile();
+
         /// <summary>Gets the traffic logic (spacing, switches, merges).</summary>
         public TrolleyTraffic Traffic => traffic;
 
@@ -74,6 +77,7 @@ namespace IndustrialConveyor.Simulation.Movement
             Application.runInBackground = true;
             InternalSettings = TrolleyInternalSettings.Load();
             Parameters.LoadStartup();
+            HeightProfile.Load();
             ResolveAvailableTrolleyTypes();
             Initialize();
         }
@@ -193,7 +197,11 @@ namespace IndustrialConveyor.Simulation.Movement
                 return;
 
             foreach (var trolley in trolleys)
+            {
+                if (trolley.Lift != null)
+                    trolley.Suspension.PlatformDropMeters = trolley.Lift.DropMeters;
                 trolley.Suspension.UpdateSuspension(trolley.Edge, trolley.SimulationPositionMeters, trolley.Trail);
+            }
         }
 
         /// <summary>Discovers scene trolleys, validates spacing, and initializes one state per independent drive.</summary>
@@ -304,7 +312,7 @@ namespace IndustrialConveyor.Simulation.Movement
         /// All trolleys are added or, when one does not fit, none.
         /// </summary>
         public IReadOnlyList<TrolleyData> AddTrolleysBetweenBarcodes(TrolleyTypeDefinition trolleyType, int count, string fromBarcode,
-            string toBarcode, out int movedCount)
+            string toBarcode, out int movedCount, int? liftTopMillimeters = null)
         {
             movedCount = 0;
             if (!initialized)
@@ -364,7 +372,7 @@ namespace IndustrialConveyor.Simulation.Movement
                     var newId = GenerateTrolleyId();
                     try
                     {
-                        added.Add(AddTrolley(trolleyType, location));
+                        added.Add(AddTrolley(trolleyType, location, liftTopMillimeters));
                     }
                     catch (InvalidOperationException exception)
                     {
@@ -391,9 +399,9 @@ namespace IndustrialConveyor.Simulation.Movement
 
         /// <summary>Adds trolleys evenly between two barcodes; see the overload with <c>movedCount</c>.</summary>
         public IReadOnlyList<TrolleyData> AddTrolleysBetweenBarcodes(TrolleyTypeDefinition trolleyType, int count, string fromBarcode,
-            string toBarcode)
+            string toBarcode, int? liftTopMillimeters = null)
         {
-            return AddTrolleysBetweenBarcodes(trolleyType, count, fromBarcode, toBarcode, out _);
+            return AddTrolleysBetweenBarcodes(trolleyType, count, fromBarcode, toBarcode, out _, liftTopMillimeters);
         }
 
         // Where a new trolley's center must not be, as distances along the route from the start location: every trolley that is
@@ -445,8 +453,11 @@ namespace IndustrialConveyor.Simulation.Movement
             return AddTrolley(trolleyType, network.ResolveMainRoute(positionMeters));
         }
 
-        /// <summary>Adds a trolley of the selected type at a point of a track edge.</summary>
-        public TrolleyData AddTrolley(TrolleyTypeDefinition trolleyType, TrackLocation location)
+        /// <summary>
+        /// Adds a trolley of the selected type at a point of a track edge. With <paramref name="liftTopMillimeters"/> it is a
+        /// lifting trolley whose platform starts at that top limit.
+        /// </summary>
+        public TrolleyData AddTrolley(TrolleyTypeDefinition trolleyType, TrackLocation location, int? liftTopMillimeters = null)
         {
             if (!initialized)
                 Initialize();
@@ -456,6 +467,7 @@ namespace IndustrialConveyor.Simulation.Movement
                 throw new ArgumentException(typeError, nameof(trolleyType));
             if (trolleys.Count >= MaximumTrolleys)
                 throw new InvalidOperationException($"The maximum number of trolleys is {MaximumTrolleys}.");
+            var lift = liftTopMillimeters.HasValue ? new TrolleyLift(liftTopMillimeters.Value) : null;
             location = NormalizeLocation(location);
 
             var template = suspensionPool.Find(suspension => suspension.TrolleyType == trolleyType) ?? suspensionPool[0];
@@ -472,6 +484,8 @@ namespace IndustrialConveyor.Simulation.Movement
             {
                 suspension.SetTrolleyType(trolleyType);
                 var trolley = CreateTrolleyData(ParseTrolleyIndex(GenerateTrolleyId()) - 1, suspension, location);
+                trolley.Lift = lift;
+                suspension.PlatformDropMeters = lift != null ? lift.DropMeters : 0f;
                 trolleys.Add(trolley);
                 trolleys.Sort(ComparePosition);
                 ValidateInitialSpacing();
@@ -647,6 +661,8 @@ namespace IndustrialConveyor.Simulation.Movement
             traffic.Step(trolleys, deltaTimeSeconds, globalEmergencyStop);
             foreach (var trolley in trolleys)
                 UpdateState(trolley);
+            foreach (var trolley in trolleys)
+                trolley.Lift?.Update(GetBarcode(trolley), deltaTimeSeconds, HeightProfile);
             trolleys.Sort(ComparePosition);
 
             SimulationTimeSeconds += deltaTimeSeconds;
@@ -750,6 +766,7 @@ namespace IndustrialConveyor.Simulation.Movement
                     : 0f;
                 trolley.IsEmergencyStopped = false;
                 trolley.IsDriveFaulted = false;
+                trolley.Lift?.Reset();
                 trolley.ErrorState = null;
                 UpdateState(trolley);
             }

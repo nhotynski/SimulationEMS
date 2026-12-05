@@ -75,6 +75,56 @@ namespace IndustrialConveyor.Tests
         }
 
         [Test]
+        public void AddedLiftingTrolley_HasAPlatformAtItsTopLimitAndHangsLowerWhenLowered()
+        {
+            WithManager(manager =>
+            {
+                var type = manager.GetTrolleyTypeForLength(3000);
+                var location = manager.GetSuggestedTrolleyLocation(type);
+
+                var trolley = manager.AddTrolley(type, location, 4300);
+
+                Assert.IsNotNull(trolley.Lift);
+                Assert.AreEqual(4300, trolley.Lift.TopMillimeters);
+                Assert.AreEqual(4300f, trolley.Lift.PositionMillimeters);
+                Assert.AreEqual(0f, trolley.Suspension.PlatformDropMeters, 1e-6f);
+
+                trolley.Lift.UseHeightProfile = true;
+                trolley.Lift.Down(120f);
+                for (var step = 0; step < 50; step++)
+                    manager.AdvanceSimulation(0.02f);
+                Assert.AreEqual(4180f, trolley.Lift.PositionMillimeters, 0.5f);
+
+                manager.ResetSimulation();
+                Assert.AreEqual(4300f, trolley.Lift.PositionMillimeters);
+
+                var ordinary = manager.AddTrolley(type, manager.GetSuggestedTrolleyLocation(type));
+                Assert.IsNull(ordinary.Lift);
+            });
+        }
+
+        [Test]
+        public void AddTrolleysBetweenBarcodes_AddsLiftingTrolleysWhenATopLimitIsGiven()
+        {
+            WithManager(manager =>
+            {
+                var type = manager.GetTrolleyTypeForLength(3000);
+                var from = manager.GetBarcodeForCenter(type, manager.GetSuggestedTrolleyLocation(type));
+                var to = from + 12000;
+                if (to > 990000)
+                {
+                    to = from;
+                    from = to - 12000;
+                }
+
+                var added = manager.AddTrolleysBetweenBarcodes(type, 3, from.ToString(), to.ToString(), 2500);
+
+                foreach (var trolley in added)
+                    Assert.AreEqual(2500, trolley.Lift.TopMillimeters);
+            });
+        }
+
+        [Test]
         public void AddTrolleysBetweenBarcodes_AddsNothingWhenTheTrolleysDoNotFitTheRange()
         {
             WithManager(manager =>

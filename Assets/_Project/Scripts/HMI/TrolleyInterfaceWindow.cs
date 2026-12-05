@@ -38,6 +38,8 @@ namespace IndustrialConveyor.Simulation.HMI
         private string editBuffer;
         private bool editInvalid;
         private string parameterMessage;
+        private string makeLiftTopInput;
+        private string profileMessage;
 
         private void Awake()
         {
@@ -80,8 +82,8 @@ namespace IndustrialConveyor.Simulation.HMI
 
             if (windowRect.width <= 0f)
             {
-                var width = Mathf.Min(1000f, Screen.width - 24f);
-                windowRect = new Rect(12f, 56f, width, Mathf.Min(700f, Screen.height - 64f));
+                var width = Mathf.Min(1600f, Screen.width - 24f);
+                windowRect = new Rect(12f, 56f, width, Screen.height - 68f);
             }
             windowRect = GUI.Window(WindowId, windowRect, DrawWindow, GUIContent.none, windowStyle);
         }
@@ -107,6 +109,9 @@ namespace IndustrialConveyor.Simulation.HMI
                 return;
             }
 
+            // Everything below the title scrolls together; there is no horizontal scroll, the content fits the window width.
+            tagScroll = GUILayout.BeginScrollView(tagScroll, false, false, GUIStyle.none, GUI.skin.verticalScrollbar,
+                GUILayout.ExpandHeight(true));
             var selected = DrawSelector(trolleys);
             GUILayout.Space(4f);
 
@@ -125,10 +130,10 @@ namespace IndustrialConveyor.Simulation.HMI
             GUILayout.Space(2f);
             DrawInternalSettings();
             DrawParameterButtons(selected);
+            DrawLiftPanel(selected);
             GUILayout.Space(4f);
 
-            var columnWidth = (windowRect.width - 20f - 32f) * 0.5f;
-            tagScroll = GUILayout.BeginScrollView(tagScroll, GUILayout.ExpandHeight(true));
+            var columnWidth = (ContentWidth - 12f) * 0.5f - 6f;
             GUILayout.BeginHorizontal();
             DrawBlock(TrolleyInterfaceLayout.EmsToMaster, selected.Interface.EmsToMaster, columnWidth, false);
             GUILayout.Space(12f);
@@ -138,6 +143,9 @@ namespace IndustrialConveyor.Simulation.HMI
 
             GUI.DragWindow(new Rect(0f, 0f, windowRect.width - 100f, 24f));
         }
+
+        // The width inside the window's padding that is left for the content next to the vertical scrollbar.
+        private float ContentWidth => windowRect.width - 20f - 26f;
 
         // Buttons wrap into rows, sorted by trolley number; the selection is kept by id so it survives trolleys being added or removed.
         private TrolleyData DrawSelector(IReadOnlyList<TrolleyData> source)
@@ -223,7 +231,7 @@ namespace IndustrialConveyor.Simulation.HMI
             GUILayout.Label($"{block.UdtName}  |  %{block.Area}0.0 - %{block.Area}B{TrolleyInterfaceLayout.ImageSizeBytes - 1}",
                 statusStyle);
 
-            var valueWidth = Mathf.Max(90f, width - 190f - 56f - 72f - 8f);
+            var valueWidth = Mathf.Max(90f, width - 190f - 56f - 72f - 28f);
             foreach (var tag in block.Tags)
             {
                 if (tag.IsSpare && !showSpare)
@@ -348,6 +356,147 @@ namespace IndustrialConveyor.Simulation.HMI
             var state = store.HasRemembered ? $"Remembered: parameters of {store.RememberedFrom}.  " : "Nothing remembered.  ";
             state += store.HasStartup ? "Startup values saved." : "No startup values.";
             GUILayout.Label(string.IsNullOrEmpty(parameterMessage) ? state : parameterMessage + "  |  " + state, statusStyle);
+        }
+
+        // The platform of the selected lifting trolley (switch, DOWN / UP / STOP) and the height profile, which is common to all
+        // lifting trolleys: when a trolley that drives from the height profile reads the barcode of a row, its platform drives to the
+        // height of that row at the speed of that row. An empty barcode switches a row off.
+        private void DrawLiftPanel(TrolleyData selected)
+        {
+            var lift = selected.Lift;
+            var profile = simulationManager.HeightProfile;
+            GUILayout.Space(4f);
+
+            if (lift != null)
+            {
+                GUILayout.BeginHorizontal();
+                lift.UseHeightProfile = GUILayout.Toggle(lift.UseHeightProfile, $"DRIVE {selected.TrolleyId} FROM HEIGHT PROFILE",
+                    GUILayout.Width(290f));
+                GUILayout.Label($"HEIGHT {lift.PositionMillimeters:F0} mm  (top {lift.TopMillimeters} mm)", labelStyle, GUILayout.Width(230f));
+                GUILayout.Label(lift.UseHeightProfile ? lift.Status : "HEIGHT PROFILE OFF: platform held at the top",
+                    lift.IsMoving ? valueOnStyle : statusStyle);
+                GUILayout.EndHorizontal();
+
+                var previousEnabled = GUI.enabled;
+                GUI.enabled = previousEnabled && lift.UseHeightProfile;
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("DOWN", buttonStyle, GUILayout.Width(80f), GUILayout.Height(26f)))
+                    lift.Down(profile.ManualSpeedMillimetersPerSecond);
+                if (GUILayout.Button("UP", buttonStyle, GUILayout.Width(80f), GUILayout.Height(26f)))
+                    lift.Up(profile.ManualSpeedMillimetersPerSecond);
+                if (GUILayout.Button("STOP", buttonStyle, GUILayout.Width(80f), GUILayout.Height(26f)))
+                    lift.Stop();
+                GUI.enabled = previousEnabled;
+                GUILayout.Label("DOWN / UP / STOP work only while the trolley drives from the height profile.", statusStyle);
+                GUILayout.EndHorizontal();
+                GUILayout.Space(4f);
+            }
+            else
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"{selected.TrolleyId} is an ordinary trolley (no platform).", statusStyle, GUILayout.Width(250f));
+                GUILayout.Label("TOP LIMIT mm", labelStyle, GUILayout.Width(90f));
+                makeLiftTopInput = GUILayout.TextField(makeLiftTopInput ?? "4300", fieldStyle, GUILayout.Width(70f));
+                if (GUILayout.Button("MAKE LIFTING TROLLEY", buttonStyle, GUILayout.Width(190f), GUILayout.Height(26f)))
+                {
+                    if (int.TryParse(makeLiftTopInput.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var top) &&
+                        top >= 1 && top <= TrolleyLift.MaximumTopMillimeters)
+                        selected.Lift = new TrolleyLift(top);
+                    else
+                        makeLiftTopInput = "4300";
+                }
+                GUILayout.Label("then the switch DRIVE FROM HEIGHT PROFILE appears here", statusStyle);
+                GUILayout.EndHorizontal();
+                GUILayout.Space(4f);
+            }
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("HEIGHT PROFILE (all lifting trolleys)", headingStyle, GUILayout.Width(330f));
+            GUILayout.Label("DOWN/UP SPEED mm/s", labelStyle, GUILayout.Width(150f));
+            DrawEntryField("Lift_Profile_Manual", profile.ManualSpeedMillimetersPerSecond.ToString(CultureInfo.InvariantCulture),
+                70f, text => TryParseSpeed(text, out var speed) && Assign(() => profile.ManualSpeedMillimetersPerSecond = speed));
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("SAVE HEIGHT PROFILE", buttonStyle, GUILayout.Width(200f), GUILayout.Height(26f)))
+            {
+                profile.Save();
+                profileMessage = "Height profile saved: it is loaded again when the program starts.";
+            }
+            var profileEnabled = GUI.enabled;
+            GUI.enabled = profileEnabled && profile.HasSaved;
+            if (GUILayout.Button("LOAD SAVED PROFILE", buttonStyle, GUILayout.Width(190f), GUILayout.Height(26f)))
+            {
+                editBufferOwner = null;
+                GUI.FocusControl(null);
+                profileMessage = profile.Load() ? "Saved height profile loaded." : "The saved height profile is not valid.";
+            }
+            if (GUILayout.Button("CLEAR SAVED PROFILE", buttonStyle, GUILayout.Width(190f), GUILayout.Height(26f)))
+            {
+                profile.ClearSaved();
+                profileMessage = "Saved height profile removed (the table in use stays as it is).";
+            }
+            GUI.enabled = profileEnabled;
+            GUILayout.Label(string.IsNullOrEmpty(profileMessage)
+                ? (profile.HasSaved ? "A height profile is saved." : "No height profile saved.")
+                : profileMessage, statusStyle);
+            GUILayout.EndHorizontal();
+
+            GUILayout.Label("When a trolley that drives from the height profile reads BARCODE (passing it, either direction) its platform " +
+                            "drives to HEIGHT mm (0 = down) at SPEED mm/s. Leave BARCODE empty to switch a row off. Enter applies a value. " +
+                            "A trolley that does not drive from the height profile is never lowered.", statusStyle);
+            var half = (TrolleyLift.StepCount + 1) / 2;
+            GUILayout.BeginHorizontal();
+            for (var column = 0; column < 2; column++)
+            {
+                GUILayout.BeginVertical(GUILayout.Width(ContentWidth * 0.5f - 6f));
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("#", statusStyle, GUILayout.Width(22f));
+                GUILayout.Label("BARCODE", statusStyle, GUILayout.Width(96f));
+                GUILayout.Label("HEIGHT mm", statusStyle, GUILayout.Width(86f));
+                GUILayout.Label("SPEED mm/s", statusStyle, GUILayout.Width(86f));
+                GUILayout.EndHorizontal();
+                for (var row = column * half; row < Mathf.Min((column + 1) * half, TrolleyLift.StepCount); row++)
+                    DrawLiftRow(profile, row);
+                GUILayout.EndVertical();
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        private void DrawLiftRow(LiftHeightProfile profile, int row)
+        {
+            var step = profile.Steps[row];
+            var name = $"Lift_Profile_{row}_";
+            GUILayout.BeginHorizontal(GUILayout.Height(RowHeight));
+            GUILayout.Label((row + 1).ToString(CultureInfo.InvariantCulture), labelStyle, GUILayout.Width(22f));
+            DrawEntryField(name + "Barcode", step.IsActive ? step.Barcode.ToString(CultureInfo.InvariantCulture) : string.Empty, 90f, text =>
+            {
+                text = text.Trim();
+                if (text.Length == 0)
+                    return Assign(() => step.Barcode = -1);
+                return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var barcode) && barcode >= 0 &&
+                       Assign(() => step.Barcode = barcode);
+            });
+            GUILayout.Space(6f);
+            DrawEntryField(name + "Height", step.HeightMillimeters.ToString(CultureInfo.InvariantCulture), 80f, text =>
+                int.TryParse(text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var height) && height >= 0 &&
+                height <= TrolleyLift.MaximumTopMillimeters && Assign(() => step.HeightMillimeters = height));
+            GUILayout.Space(6f);
+            DrawEntryField(name + "Speed", step.SpeedMillimetersPerSecond.ToString(CultureInfo.InvariantCulture), 80f, text =>
+                TryParseSpeed(text, out var speed) && Assign(() => step.SpeedMillimetersPerSecond = speed));
+            GUILayout.EndHorizontal();
+        }
+
+        private static bool TryParseSpeed(string text, out int speed)
+        {
+            return int.TryParse(text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out speed) && speed >= 1 &&
+                   speed <= TrolleyLift.MaximumSpeedMillimetersPerSecond;
+        }
+
+        private static bool Assign(Action assignment)
+        {
+            assignment();
+            return true;
         }
 
         // Settings of the trolley logic that are not part of the PLC interface; common to every trolley.

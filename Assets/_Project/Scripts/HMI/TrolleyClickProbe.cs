@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using IndustrialConveyor.Simulation.Communication;
+using IndustrialConveyor.Simulation.Logic;
 using IndustrialConveyor.Simulation.Movement;
 using IndustrialConveyor.Simulation.Track;
 using UnityEngine;
@@ -33,11 +34,14 @@ namespace IndustrialConveyor.Simulation.HMI
         private int clickCount;
         private bool expanded;
         private const string DefaultLengthText = "3000";
+        private const string DefaultLiftTopText = "4300";
 
         private string addLengthInput;
         private string addManyCountInput;
         private string addManyFromInput;
         private string addManyToInput;
+        private bool addLift;
+        private string addLiftTopInput;
         private string addPositionInput;
         private bool addPositionInitialized;
         private string panelError;
@@ -491,6 +495,12 @@ namespace IndustrialConveyor.Simulation.HMI
             addLengthInput = GUILayout.TextField(addLengthInput ?? DefaultLengthText, fieldStyle, GUILayout.Width(112f));
             GUILayout.EndHorizontal();
 
+            // A lifting trolley carries a platform that is lowered and raised; the top limit is typed here.
+            GUILayout.BeginHorizontal();
+            addLift = GUILayout.Toggle(addLift, "LIFTING TROLLEY", GUILayout.Width(150f));
+            GUILayout.Label("TOP LIMIT mm", statusStyle, GUILayout.Width(80f));
+            addLiftTopInput = GUILayout.TextField(addLiftTopInput ?? DefaultLiftTopText, fieldStyle, GUILayout.Width(80f));
+            GUILayout.EndHorizontal();
             GUILayout.BeginHorizontal();
             GUILayout.Label("POSITION (barcode)", statusStyle, GUILayout.Width(112f));
             if (!addPositionInitialized)
@@ -501,8 +511,8 @@ namespace IndustrialConveyor.Simulation.HMI
             }
             addPositionInput = GUILayout.TextField(addPositionInput ?? "0", fieldStyle, GUILayout.Width(112f));
             if (GUILayout.Button("ADD", buttonStyle, GUILayout.Width(70f), GUILayout.Height(28f)) &&
-                TryGetLengthType(out var type, true))
-                AddSelectedTrolley(type);
+                TryGetLengthType(out var type, true) && TryGetLiftTop(out var liftTop))
+                AddSelectedTrolley(type, liftTop);
             GUILayout.EndHorizontal();
 
             // Evenly spaced between two barcodes, with the length typed above.
@@ -515,12 +525,31 @@ namespace IndustrialConveyor.Simulation.HMI
             GUILayout.Label("TO", statusStyle, GUILayout.Width(26f));
             addManyToInput = GUILayout.TextField(addManyToInput ?? string.Empty, fieldStyle, GUILayout.Width(100f));
             if (GUILayout.Button("ADD MANY", buttonStyle, GUILayout.Width(90f), GUILayout.Height(28f)) &&
-                TryGetLengthType(out var manyType, true))
-                AddManyTrolleys(manyType);
+                TryGetLengthType(out var manyType, true) && TryGetLiftTop(out var manyLiftTop))
+                AddManyTrolleys(manyType, manyLiftTop);
             GUILayout.EndHorizontal();
         }
 
-        private void AddManyTrolleys(IndustrialConveyor.Simulation.TrolleyTypes.TrolleyTypeDefinition trolleyType)
+        // The top limit of the platform when the lifting trolley box is ticked, null for an ordinary trolley.
+        private bool TryGetLiftTop(out int? liftTopMillimeters)
+        {
+            liftTopMillimeters = null;
+            if (!addLift)
+                return true;
+
+            if (!int.TryParse((addLiftTopInput ?? DefaultLiftTopText).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out var millimeters) || millimeters < 1 || millimeters > TrolleyLift.MaximumTopMillimeters)
+            {
+                panelError = $"Enter the top limit of the lift as a whole number of millimeters (1 - {TrolleyLift.MaximumTopMillimeters}).";
+                panelMessage = null;
+                return false;
+            }
+
+            liftTopMillimeters = millimeters;
+            return true;
+        }
+
+        private void AddManyTrolleys(IndustrialConveyor.Simulation.TrolleyTypes.TrolleyTypeDefinition trolleyType, int? liftTopMillimeters)
         {
             if (!int.TryParse((addManyCountInput ?? string.Empty).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture,
                     out var count))
@@ -533,9 +562,9 @@ namespace IndustrialConveyor.Simulation.HMI
             try
             {
                 var added = simulationManager.AddTrolleysBetweenBarcodes(trolleyType, count, addManyFromInput, addManyToInput,
-                    out var movedCount);
+                    out var movedCount, liftTopMillimeters);
                 scrollPosition.y = float.MaxValue;
-                panelMessage = $"Added {added.Count} trolleys ({trolleyType.DisplayName}) from barcode " +
+                panelMessage = $"Added {added.Count} trolleys ({trolleyType.DisplayName}{LiftText(liftTopMillimeters)}) from barcode " +
                                $"{simulationManager.GetBarcode(added[0])} to {simulationManager.GetBarcode(added[added.Count - 1])}.";
                 if (movedCount > 0)
                     panelMessage += $" {movedCount} placed further along to keep clear of other trolleys.";
@@ -681,7 +710,12 @@ namespace IndustrialConveyor.Simulation.HMI
                 (trolley.TargetSpeedMetersPerSecond * 1000f).ToString("F0", CultureInfo.InvariantCulture);
         }
 
-        private void AddSelectedTrolley(IndustrialConveyor.Simulation.TrolleyTypes.TrolleyTypeDefinition trolleyType)
+        private static string LiftText(int? liftTopMillimeters)
+        {
+            return liftTopMillimeters.HasValue ? $", lift top {liftTopMillimeters.Value} mm" : string.Empty;
+        }
+
+        private void AddSelectedTrolley(IndustrialConveyor.Simulation.TrolleyTypes.TrolleyTypeDefinition trolleyType, int? liftTopMillimeters)
         {
             if (trolleyType == null)
             {
@@ -696,14 +730,14 @@ namespace IndustrialConveyor.Simulation.HMI
 
             try
             {
-                var trolley = simulationManager.AddTrolley(trolleyType, center);
+                var trolley = simulationManager.AddTrolley(trolleyType, center, liftTopMillimeters);
                 var barcode = simulationManager.GetBarcode(trolley);
                 var where = barcode >= 0 ? barcode.ToString(CultureInfo.InvariantCulture) : "-";
                 positionInputs[trolley.TrolleyId] = where;
                 targetInputs[trolley.TrolleyId] = (trolley.TargetSpeedMetersPerSecond * 1000f)
                     .ToString("F0", CultureInfo.InvariantCulture);
                 scrollPosition.y = float.MaxValue;
-                panelMessage = $"Added {trolley.TrolleyId} ({trolley.TrolleyType.DisplayName}) at barcode {where}.";
+                panelMessage = $"Added {trolley.TrolleyId} ({trolley.TrolleyType.DisplayName}{LiftText(liftTopMillimeters)}) at barcode {where}.";
                 panelError = null;
                 Debug.Log(panelMessage, this);
             }

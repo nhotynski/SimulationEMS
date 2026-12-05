@@ -100,6 +100,9 @@ namespace IndustrialConveyor.Simulation.Movement
         /// <summary>Gets the PLC interface process images of this trolley (display only, not used by the simulation yet).</summary>
         public TrolleyInterfaceData Interface { get; } = new TrolleyInterfaceData();
 
+        /// <summary>Gets the lowering platform of a lifting trolley; null for an ordinary trolley.</summary>
+        public TrolleyLift Lift { get; internal set; }
+
         internal TrolleySuspension Suspension { get; }
 
         internal int StepIndex { get; set; }

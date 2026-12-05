@@ -459,3 +459,35 @@ Zrzut użytkownika: zawieszki (białe prostopadłościany) wyglądają na dużo 
 - Zmiana: TrolleySuspension - po zbudowaniu wizualizacji z kotew usuwane sa wszystkie inne dzieci (RemoveOtherChildren), a DestroyVisual w Play najpierw dezaktywuje i odpina obiekt, potem Destroy.
 - Test: TrolleyAddManyTests.AddedTrolleys_HaveExactlyOneBodyOfTheTypedLength (jeden korpus, skala Z = 3 m).
 - Status: kompilacja 0 bledow. NIEZWERYFIKOWANE w Unity (Play Mode blokuje przeladowanie skryptow i testy) - nie potwierdzono, ze to byla przyczyna.
+
+## 2026-12-05 12:00 - Zawieszka opuszczana (platforma)
+
+- Dodano drugi rodzaj zawieszki: "LIFTING TROLLEY" (ptaszek + TOP LIMIT mm, domyslnie 4300) w panelu ADD TROLLEY; dziala dla ADD i ADD MANY. To cecha zawieszki, nie typu - dowolna dlugosc moze byc zwykla albo opuszczana.
+- Nowa klasa TrolleyLift (Scripts/TrolleyLogic/TrolleyLift.cs): pozycja platformy w mm, start na gorze (limit), 0 = dol; ruch ze stala predkoscia do celu; DOWN / UP / STOP (predkosc reczna domyslnie 120 mm/s).
+- Tabela wysokosci (10 wierszy: BARCODE, HEIGHT mm, SPEED mm/s): gdy zawieszka mija barcode wiersza (w obie strony; skok barcode > 1000 mm jest ignorowany), platforma jedzie na wysokosc z wiersza z predkoscia z wiersza. Pusty BARCODE = wiersz wylaczony. Tabela dziala niezaleznie od DRIVE FROM INTERFACE.
+- Wizualnie: korpus zawieszki opuszcza sie pod kolami o (limit - pozycja) (TrolleySuspension.PlatformDropMeters). Panel LIFT PLATFORM w oknie INTERFACE (tylko dla zawieszek opuszczanych). ResetSimulation przywraca platforme na gore.
+- Nie robione: tagi PLC dla windy (w Excelu ich nie ma), zapis tabeli do PlayerPrefs / REMEMBER PARAMETERS, linka/slup miedzy kolami a platforma.
+- Testy (Unity, EditMode): nowe TrolleyLiftTests (6) i 2 w TrolleyAddManyTests - wszystkie OK. Caly przebieg: 80 OK, 5 niezaliczonych (stare: 3x TrolleyMovementTests zla sciezka sceny, 2x okno OK 10 mm/0 mm - stop 10 mm za celem, nadal niewyjasnione). NIE sprawdzone w Play (wyglad, klikanie w oknie).
+
+## 2026-12-05 12:30 - Height profile globalny + przelacznik "DRIVE FROM HEIGHT PROFILE"
+
+- Tabela wysokosci (10 wierszy) jest teraz wspolna dla wszystkich zawieszek opuszczanych: LiftHeightProfile w TrolleySimulationManager.HeightProfile (tez predkosc DOWN/UP, domyslnie 120 mm/s). Panel HEIGHT PROFILE w oknie INTERFACE jest zawsze widoczny.
+- Przelacznik per zawieszka DRIVE Tx FROM HEIGHT PROFILE (TrolleyLift.UseHeightProfile, domyslnie wylaczony). Wlaczony: wiersze tabeli i DOWN/UP/STOP dzialaja. Wylaczony: platforma nie jest opuszczana wcale (wiersze ignorowane, DOWN/UP/STOP nieaktywne), a opuszczona wraca na gore z predkoscia DOWN/UP. Docelowo (po dodaniu tagow PLC) sterowanie bedzie z tagow zamiast z tabeli.
+- Testy: TrolleyLiftTests (8) i 2 w TrolleyAddManyTests OK; caly przebieg 82 OK, 5 starych niezaliczonych (3x zla sciezka sceny, 2x okno OK 10/0 mm). NIE sprawdzone w Play.
+
+## 2026-12-05 14:00 - Przelacznik height profile widoczny dla kazdej zawieszki
+
+- Przelacznik DRIVE Tx FROM HEIGHT PROFILE byl widoczny tylko dla zawieszek opuszczanych (uzytkownik zaznaczyl zwykla i go nie widzial). Dla zwyklej zawieszki panel pokazuje teraz informacje i przycisk MAKE LIFTING TROLLEY (TOP LIMIT mm), ktory zamienia zaznaczona zawieszke w opuszczana.
+- Kompilacja 0 bledow. Niezweryfikowane w Unity.
+
+## 2026-12-05 14:40 - Okno INTERFACE: jedno okno, wieksze, bez przewijania w poziomie
+
+- Cala zawartosc pod tytulem (selektor, ustawienia, parametry, lift/height profile, tagi) przewija sie razem jednym paskiem pionowym; wczesniej przewijaly sie tylko tagi na dole.
+- Okno startuje wieksze: szerokosc do 1600 px, wysokosc prawie na caly ekran. Szerokosci kolumn tagow i tabeli height profile sa liczone z szerokosci okna (z zapasem na pasek przewijania), poziomy pasek jest wylaczony.
+- Kompilacja 0 bledow. Niezweryfikowane w Unity (Play: okno liczy rozmiar przy pierwszym otwarciu).
+
+## 2026-12-05 15:10 - Zapamietywanie height profile
+
+- W panelu HEIGHT PROFILE: SAVE HEIGHT PROFILE (zapis tabeli 10 wierszy i predkosci DOWN/UP w PlayerPrefs, klucz LiftHeightProfile), LOAD SAVED PROFILE (przywraca zapis), CLEAR SAVED PROFILE (kasuje zapis, aktualna tabela zostaje). Zapisany profil jest ladowany automatycznie przy starcie programu (TrolleySimulationManager.Awake).
+- Klasa LiftHeightProfile: Save/Load/ClearSaved/HasSaved; uszkodzony zapis jest odrzucany bez zmiany tabeli.
+- Test HeightProfile_IsSavedAndLoadedBack OK; caly przebieg: 83 OK, 5 starych niezaliczonych (3x zla sciezka sceny, 2x okno OK). NIE sprawdzone w Play.

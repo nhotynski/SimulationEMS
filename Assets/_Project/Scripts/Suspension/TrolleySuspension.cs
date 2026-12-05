@@ -65,6 +65,9 @@ namespace IndustrialConveyor.Simulation.Suspension
         /// <summary>Gets or sets the extra height of the trolley above the track while a lift carries it, in meters.</summary>
         public float VerticalOffsetMeters { get; set; }
 
+        /// <summary>Gets or sets how far the body (the platform of a lifting trolley) hangs lower than usual, in meters.</summary>
+        public float PlatformDropMeters { get; set; }
+
         private void Awake()
         {
             Initialize();
@@ -176,7 +179,7 @@ namespace IndustrialConveyor.Simulation.Suspension
             if (bodyForward.sqrMagnitude < 0.0001f)
                 bodyForward = frame.TransformDirection(frontSample.Tangent).normalized;
 
-            BodyPosition = (FrontWheelPosition + RearWheelPosition) * 0.5f - bodyUp * trolleyType.SuspensionHeightMeters;
+            BodyPosition = (FrontWheelPosition + RearWheelPosition) * 0.5f - bodyUp * (trolleyType.SuspensionHeightMeters + PlatformDropMeters);
             BodyRotation = Quaternion.LookRotation(bodyForward, bodyUp) * Quaternion.Euler(bodyRotationOffsetDegrees);
             ApplyVisualTransforms();
         }
